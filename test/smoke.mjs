@@ -97,6 +97,7 @@ function makeReq(method, url, body, headers) {
 function makeRes() {
   return {
     statusCode: 200, headers: {}, body: '', ended: false,
+    setHeader(k, v) { this.headers[String(k).toLowerCase()] = v },
     writeHead(code, headers) { this.statusCode = code; Object.assign(this.headers, headers || {}) },
     write(s) { this.body += String(s); return true },
     end(s) { if (s !== undefined) this.body += String(s); this.ended = true; return this },
@@ -163,16 +164,16 @@ function createHost({ workspaceRoot, dshHome, fsEncoding, connection, llm, setti
   return { ctx, registered, routes, hooks, fs, timers }
 }
 
-async function callRoute(routes, method, url, body, headers) {
+async function callRoute(routes, method, url, body, headers, peer) {
   const entry = routes.find((r) => url.startsWith(r.path))
   if (!entry) throw new Error('no route for ' + url)
   const req = makeReq(method, url, body, headers)
   const res = makeRes()
-  await entry.handler(req, res)
+  await entry.handler(req, res, peer)
   const trimmed = String(res.body || '').trim()
   let parsed = null
   try { parsed = trimmed ? JSON.parse(trimmed) : null } catch (e) { parsed = null }
-  return { status: res.statusCode, body: trimmed, data: parsed }
+  return { status: res.statusCode, body: trimmed, data: parsed, headers: res.headers }
 }
 
 function makeExec(workspaceRoot, name, args, session) {
@@ -461,6 +462,37 @@ ok('apply 注册了 tools/pre-execute 钩子', typeof host.hooks.get('tools/pre-
   ok('★ 第一层：非回环 Host → 403（与缺凭据的 401 区分）', badHost.status === 403, 'status=' + badHost.status)
   const crossSite = await callRoute(fh.routes, 'GET', '/permgate/status', undefined, { host: '127.0.0.1:3080', 'sec-fetch-site': 'cross-site', cookie: 'dsh-auth-abc=xyz' })
   ok('★ 第一层：cross-site → 403（即便带凭据）', crossSite.status === 403, 'status=' + crossSite.status)
+  process.env.DSH_HOME = dshHome
+}
+
+// ── 第一层（DSH 0.3.0+）：webServer 完成 admit 后把 peer 交给 handler ────────────
+// 路由显式 auth:'required'：webServer 在 handler 之前完成 Host/Origin + 令牌认证，
+// 拒绝时直接回纯文本 401/403/503（handler 不会被调用），放行时把已认证的 peer
+// 作为 handler 第三个参数传入。插件只认 peer：不重复调用 conn.admit()（Cordis
+// traceable proxy 会把 this.authentication 改写成 connection.authentication 的
+// 注入访问，未 inject 的插件上下文会抛错），也不释放 webServer 的 peer。
+{
+  let disposedByPlugin = false
+  const fh = createHost({
+    workspaceRoot: tmpdirFor('pg-admit-ws-'),
+    dshHome: tmpdirFor('pg-admit-home-'),
+    // 不提供 connection：只要 peer 到位，就不该去碰 requestRejection 或兜底栅栏
+  })
+  ok('★ 路由注册显式声明 auth: required（不依赖 0.3.0 的默认值）',
+    !!fh.routes[0] && fh.routes[0].auth === 'required', JSON.stringify(fh.routes[0] && fh.routes[0].auth))
+
+  const peer = { id: 'peer-webserver', dispose: async () => { disposedByPlugin = true } }
+  // 故意给一个非回环 Host：既然 webServer 已放行，插件不该再用请求头判据把它否掉
+  const okStatus = await callRoute(fh.routes, 'GET', '/permgate/status', undefined, { host: 'evil.example' }, peer)
+  ok('★★ 0.3.0：webServer 传入 peer 即放行（不再看请求头栅栏）',
+    okStatus.status === 200 && !!(okStatus.data && okStatus.data.configPath), 'status=' + okStatus.status)
+  ok('★★ 0.3.0：诊断头标记为 webserver-peer', okStatus.headers['x-permgate-fence'] === 'webserver-peer', JSON.stringify(okStatus.headers))
+  ok('★★ 0.3.0：插件不释放 webServer 的 peer（所有权在 webServer）', disposedByPlugin === false)
+
+  // 没有 peer、也没有 connection：退回第二层兜底栅栏，伪造头必须被拒
+  const forged = await callRoute(fh.routes, 'GET', '/permgate/status', undefined, { host: '127.0.0.1:3080' })
+  ok('★ 0.3.0：无 peer 且无 connection → 兜底栅栏拒绝', forged.status === 403, 'status=' + forged.status)
+  ok('★ 0.3.0：兜底 403 带 untrusted-origin code', !!(forged.data && forged.data.code === 'untrusted-origin'), JSON.stringify(forged.data))
   process.env.DSH_HOME = dshHome
 }
 

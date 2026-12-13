@@ -567,6 +567,9 @@ window.__ModuleLoader__.load({
 			// 「全 ask/inherit」的假配置渲染（它只判 if(!s) return），/permgate/pending 的 403 body 经
 			// Array.isArray 兜底变成空数组 —— 审批卡片凭空消失、用户点不到任何按钮，而这类审批按设计
 			// 会一直等下去。故统一在此转成可识别的错误，让各调用方已有的 catch / r.error 分支去报。
+			// 注意 0.3.0 的另一条拒绝路径：webServer 自身（auth: 'required'）直接回纯文本
+			// 'unauthorized'/'forbidden'，没有插件的 JSON code。下面按**状态码**补齐 code，
+			// 否则 isFenceError 认不出 → SSE 探测不停止 → 3 秒一次空轮询，用户只看到「没有待审批」。
 			function fenceErrorOf(r) {
 				if (!r || typeof r !== 'object') return null;
 				if (r.code === 'untrusted-origin') return T('panel.fenceUntrusted');
@@ -580,7 +583,13 @@ window.__ModuleLoader__.load({
 			// 会把这些原因吞掉，用户看到的信息量比改动前还少。
 			return fetch(path, opts).then((r) => {
 				if (!r.ok) {
-					return r.json().catch(() => null).then((body) => {
+					return r.json().catch(() => null).then((raw) => {
+						// JSON 解析失败（DSH 自己的纯文本拒绝）时按状态码合成 code。
+						// 有 JSON code 的仍以宿主给的为准，不覆盖插件自己更精确的判定。
+						const body = (raw && typeof raw === 'object') ? raw
+							: ((r.status === 401 || r.status === 403)
+								? { code: r.status === 401 ? 'unauthenticated' : 'untrusted-origin' }
+								: raw);
 						const err = new Error(fenceErrorOf(body) || (body && body.error) || ('HTTP ' + r.status));
 						err.status = r.status;
 						err.code = (body && body.code) || null;
