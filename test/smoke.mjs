@@ -186,6 +186,41 @@ function makeExec(workspaceRoot, name, args, session) {
   }
 }
 
+// ── 真实 Session 的构造（跨版本）──────────────────────────────────────────────
+//
+// 决策日志那几组必须用**真 Session**：appendPluginRecord 对 receiver 做品牌校验，
+// 普通对象会抛 "Receiver must be an instance of class Session"。
+//
+// 构造路径随 DSH 0.2.3-alpha.3 变了：`Session.create(id)` 与 `Session.fromRestore`
+// 被移除（session-construction-data 指南），改为「先建 SessionData，再 fromData」。
+// 新版三个符号分别在 dsh-session-store / dsh-session-data / dsh-session 里，
+// 旧版（<=0.2.2）的 dsh-session 自带 Session.create。两条路径都试 ——
+// 只写新路径会在旧宿主上抛，只写旧路径在新宿主上直接崩
+// （实测：Cannot read properties of undefined (reading 'create') 把后面的用例全吃掉）。
+async function mkRealSession(id) {
+  const store = await loadDep('@deepseek-ai/dsh-session-store')
+  const data = await loadDep('@deepseek-ai/dsh-session-data')
+  const base = await loadDep('@deepseek-ai/dsh-session')
+  if (typeof store.Session?.fromData === 'function' && typeof data.ArraySessionData === 'function'
+    && typeof base.buildSessionHeader === 'function' && typeof base.checkSessionLog === 'function') {
+    const header = base.buildSessionHeader(id, {})
+    const log = base.checkSessionLog(id, header, [], undefined, 'snapshot')
+    return store.Session.fromData(new data.ArraySessionData(log, null), { mode: 'create' })
+  }
+  if (typeof base.Session?.create === 'function') return base.Session.create(id)
+  throw new Error('无法构造真实 Session：新旧两条构造路径都不可用')
+}
+
+// pluginRecordOf 同样迁过：0.2.3-alpha.3 起在 dsh-session-store。
+// 取错来源不会报错，只会让 recs 恒为空 —— 那正是「假绿」，故两条来源都试、都缺才抛。
+async function pluginRecordOfOf() {
+  const store = await loadDep('@deepseek-ai/dsh-session-store')
+  const base = await loadDep('@deepseek-ai/dsh-session')
+  const fn = store.pluginRecordOf || base.pluginRecordOf
+  if (typeof fn !== 'function') throw new Error('pluginRecordOf 不可用（新旧来源都没有）')
+  return fn
+}
+
 // ── 临时目录的**统一清理** ────────────────────────────────────────────────────
 //
 // 本文件有 100+ 处 `mkdtempSync`，此前靠每块手写 `rmSync` 收尾。问题是：
@@ -389,9 +424,13 @@ ok('apply 注册了 tools/pre-execute 钩子', typeof host.hooks.get('tools/pre-
     (await probe('cordis_inspect_self')) === false)
   ok('★ 失效工具：用户手填的自定义工具名不被清理（my_custom_tool 仍按显式 allow 放行）',
     (await probe('my_custom_tool')) === true)
-  // 仍被 DSH 注册的 inspect_* 必须留下 —— 这是「只删失效名单」而不是「一刀切」的对照
-  ok('★ 失效工具：仍被注册的 cordis_inspect_list 未被误删（键还在，仍按 allow 裁决）',
-    (await probe('cordis_inspect_list')) === true)
+  // 合并后的新名必须留下 —— 这是「只删失效名单」而不是「一刀切」的对照。
+  // cordis_inspect 自 0.2.2-rc.3 起取代 inspect_list / inspect_query 两个旧名。
+  ok('★ 失效工具：合并后的 cordis_inspect 未被误删（键在表里，仍按 allow 裁决）',
+    (await probe('cordis_inspect')) === true)
+  // 被取代的两个旧名必须按失效处理（否则面板上留两行改不动任何东西的设置）
+  ok('★★ 失效工具：cordis_inspect_list / cordis_inspect_query 已被合并，残留键被丢弃',
+    (await probe('cordis_inspect_list')) === false && (await probe('cordis_inspect_query')) === false)
 
   // 清理必须落盘：否则每次加载都要重算，面板行仍来自磁盘旧值
   const savedCfg = JSON.parse(readFileSync(join(home, 'dsh-permgate', 'config.json'), 'utf8'))
@@ -544,7 +583,12 @@ async function runApproval(name, args, fileText, fileName) {
   const pending = pre(exec, async () => ({ kind: 'allow' }))
   pending.then(mark, mark)
   const item = await awaitPending(name, done)
-  if (!item) return { id: null, pending, decided: null, diff: null }
+  // 无弹窗 = 判定直接落定（allow / deny）。把最终动作也带出来：「有没有弹窗」与
+  // 「最终动作是什么」是两条独立的观测量，只返回 id:null 时后者无从断言。
+  if (!item) {
+    const outcome = await withTimeout(pending.then((v) => v, (e) => ({ kind: 'error', reason: String((e && e.message) || e) })), 'pre-execute settle')
+    return { id: null, pending, decided: null, diff: null, outcome }
+  }
   const diff = await withTimeout(callRoute(host.routes, 'POST', '/permgate/file-diff', { id: item.id, lang: 'zh' }), 'file-diff')
   const decided = await withTimeout(callRoute(host.routes, 'POST', '/permgate/decide', { id: item.id, action: 'deny', lang: 'zh' }), 'decide')
   const outcome = await withTimeout(pending, 'pre-execute settle')
@@ -575,6 +619,193 @@ group('2. str_replace 唯一性（old_str 重复 → 提示将失败，不画假
   ok('file-diff 返回 ok:false', !!(r.diff && r.diff.data && r.diff.data.ok === false))
   const err = r.diff && r.diff.data && r.diff.data.error
   ok('提示 old_str 多次出现', /出现多次|occurs multiple/.test(JSON.stringify(err || '')), JSON.stringify(err))
+}
+
+// ─────────────────────────────────────────────────────────────
+group('2b. apply_patch：多文件目标进 edit 分类，取更严者，只弹一次窗')
+{
+  // 0.2.3-alpha.2 起 tool-fs.applyPatch 默认跟随 edit，模型手里就有了这个工具。
+  // 它的参数里**没有** file_path（只有一整段 input），而判定链原先只认 pathArg(args) ——
+  // 结果是整条调用掉到兜底策略，同时跳过 edit 分类与区外写闸。本组钉的是那条缺口。
+  const patch = (lines) => lines.join('\n')
+
+  // ① 区内多文件：两个目标都落 edit 分类，只产生**一条** pending
+  {
+    const p = patch([
+      '*** Begin Patch',
+      '*** Add File: new1.txt',
+      '+hello',
+      '*** Update File: a.txt',
+      '@@',
+      '-L1',
+      '+L1x',
+      '*** End Patch',
+    ])
+    const r = await runApproval('apply_patch', { input: p }, 'L1\nL2\n')
+    ok('★ apply_patch 进审批链路（不再落到兜底策略）', !!r.id,
+      JSON.stringify({ id: r.id, reason: r.item && r.item.reason }))
+    ok('★★ apply_patch 的 cat 是 edit（不是 fallback）', r.item && r.item.cat === 'edit',
+      JSON.stringify(r.item && r.item.cat))
+    // 多目标下发：参数区逐行、详情逐文件。这是「弹窗能看清改了哪些文件」的唯一数据来源。
+    const paths = (r.item && r.item.paths) || []
+    ok('★★ apply_patch 下发全部目标（弹窗据此逐行显示）',
+      paths.length === 2 && paths[0].kind === 'add' && paths[1].kind === 'update',
+      JSON.stringify(paths))
+    ok('★ apply_patch 的参数区逐文件一行（含操作种类）',
+      Array.isArray(r.item && r.item.argLines) && r.item.argLines.length === 2
+      && r.item.argLines[0].label === '新增' && r.item.argLines[1].label === '修改',
+      JSON.stringify(r.item && r.item.argLines))
+    // 一次 patch 只弹一次：池里只该有这一条。
+    const list = await callRoute(host.routes, 'GET', '/permgate/pending')
+    const mine = (Array.isArray(list.data) ? list.data : []).filter((x) => x.tool === 'apply_patch')
+    ok('★★ 一次 apply_patch 只产生一条待审批（不按文件数逐个弹窗）', mine.length === 0,
+      JSON.stringify(mine.length))
+    // 详情：两个文件各一块
+    const d = r.diff && r.diff.data
+    ok('★★ apply_patch 详情是多文件载荷', !!(d && d.ok === true && d.kind === 'patch' && Array.isArray(d.files)),
+      JSON.stringify(d && { ok: d.ok, kind: d.kind, n: d.files && d.files.length, err: d.error }))
+    ok('★ apply_patch 详情逐文件一块（新增 + 修改）',
+      !!(d && d.files && d.files.length === 2 && d.files[0].kind === 'new' && d.files[1].kind === 'modified'),
+      JSON.stringify(d && d.files && d.files.map((f) => ({ k: f.kind, e: !!f.error }))))
+    ok('★ apply_patch 的 update 块生成了真实 diff（hunk 应用成功）',
+      !!(d && d.files && d.files[1] && Array.isArray(d.files[1].ops)
+        && d.files[1].ops.some((o) => o.t === 'a' && o.s === 'L1x')
+        && d.files[1].ops.some((o) => o.t === 'd' && o.s === 'L1')),
+      JSON.stringify(d && d.files && d.files[1] && d.files[1].ops))
+  }
+
+  // ② 区外目标：patch 里只要有一个文件在工作区外，整条就按区外写闸判 —— 取更严者。
+  {
+    const outside = process.platform === 'win32' ? 'B:/outside-pg.txt' : '/tmp/outside-pg.txt'
+    const p = patch([
+      '*** Begin Patch',
+      '*** Add File: inside-pg.txt',
+      '+ok',
+      '*** Add File: ' + outside,
+      '+bad',
+      '*** End Patch',
+    ])
+    const r = await runApproval('apply_patch', { input: p })
+    ok('★★ 区外目标把整条 patch 抬到区外写闸（区内文件不得让区外那个蒙混过关）',
+      !!(r.item && r.item.cat && r.item.cat !== 'edit'),
+      JSON.stringify({ cat: r.item && r.item.cat, reason: r.item && r.item.reason }))
+  }
+
+  // ③ 解析不出目标：仍在分类判定链上（区外写闸 + edit 闸），不落兜底策略。
+  // 这是本组的**安全方向**断言：兜底一旦被用户设成 allow，读不懂的 patch 就是无审查写盘。
+  //
+  // `cat` **不固定为 edit**：目标集不完整时区外写闸也要参与（本插件与上游 parse.ts 是两份
+  // 独立实现，读不懂不等于工具会拒绝），故 `cat` 是「作出结论的那道闸」，默认配置下是
+  // directory。判据取「没落 fallback」——那才是本条要守的属性。
+  {
+    await callRoute(host.routes, 'POST', '/permgate/set-fallback', { target: 'global', mode: 'allow', lang: 'zh' })
+    const r = await runApproval('apply_patch', { input: '这不是 patch' })
+    ok('★★ 无法解析的 patch 仍被分类闸拦截（兜底 allow 不得放行它）',
+      !!r.id && r.item && r.item.cat && r.item.cat !== 'fallback',
+      JSON.stringify({ id: r.id, cat: r.item && r.item.cat, reason: r.item && r.item.reason }))
+    // 复原：后续用例依赖兜底策略的默认值。
+    await callRoute(host.routes, 'POST', '/permgate/set-fallback', { target: 'global', mode: 'ask', lang: 'zh' })
+  }
+
+  // ④ 目标数上限：超过 PATCH_MAX_OPS 判「无法确定目标」，不静默截断。
+  // 截断会让后半段路径既不进判定也不进弹窗 —— 正是这条链路要防的 fail-open。
+  //
+  // cat **不再固定为 edit**：这两个上限是本插件自己加的，工具侧没有对应检查，超限 patch
+  // 会被照常执行，所以目标集读不全时区外写闸必须参与 —— `cat` 因此是「作出结论的那道闸」
+  // （默认配置下是区外写闸 directory）。判据只要求「仍在分类判定链上、没落兜底」。
+  {
+    const many = ['*** Begin Patch']
+    for (let i = 0; i < 70; i++) many.push('*** Add File: f' + i + '.txt', '+x')
+    many.push('*** End Patch')
+    const r = await runApproval('apply_patch', { input: many.join('\n') })
+    ok('★★ 目标数超限判「无法确定目标」（不静默截断后半段路径）',
+      !!r.id && r.item && r.item.cat !== 'fallback' && (r.item.paths || []).length === 0,
+      JSON.stringify({ id: r.id, cat: r.item && r.item.cat, n: (r.item && r.item.paths || []).length }))
+  }
+
+  // ⑤ 超限 patch 的区外写闸必须参与：edit=allow + 区外写闸=deny 时整条被拒。
+  // 旧实现把「读不出目标」一律读成「工具侧会拒绝这条 patch」，于是 edit=allow 就让它
+  // 无弹窗通过 —— 而工具侧没有这两个上限，超限 patch 会被照常执行（含区外写入）。
+  {
+    await callRoute(host.routes, 'POST', '/permgate/set-category', { target: 'global', category: 'edit', mode: 'allow', lang: 'zh' })
+    await callRoute(host.routes, 'POST', '/permgate/set-category', { target: 'global', category: 'directory', mode: 'deny', lang: 'zh' })
+    const many = ['*** Begin Patch']
+    for (let i = 0; i < 70; i++) many.push('*** Add File: f' + i + '.txt', '+x')
+    many.push('*** End Patch')
+    const r = await runApproval('apply_patch', { input: many.join('\n') })
+    ok('★★ 目标数超限时区外写闸仍参与（edit=allow 不得让区外写入无闸通过）',
+      !r.id && r.outcome && r.outcome.kind === 'deny',
+      JSON.stringify({ id: r.id, outcome: r.outcome }))
+    // 复原：后续用例依赖 edit 默认 ask（会弹窗）与区外写闸默认 ask。
+    await callRoute(host.routes, 'POST', '/permgate/set-category', { target: 'global', category: 'edit', mode: 'ask', lang: 'zh' })
+    await callRoute(host.routes, 'POST', '/permgate/set-category', { target: 'global', category: 'directory', mode: 'ask', lang: 'zh' })
+  }
+
+  // ⑥ 与上游 parsePatch 的目标集对拍。
+  //
+  // 这条挡的是**两份解析器不同源**这一类缺陷：本插件 parsePatchOperations 是
+  // dsh-fs-patch parse.ts 的独立复刻，只要两者对同一段 patch 读出不同的文件集，就是
+  // 「审 A 写 B」或「审不出目标」—— 而且方向是双向的（上游接受、我们读不懂时，把
+  // 「读不懂」当成「工具会拒绝」就是 fail-open）。这类差异只有对拍能挡住：单看本插件
+  // 的实现，「用 trim 判 END」在它自己的语义里是自洽的。
+  //
+  // 判据：**上游读得出，本插件就必须读得出且目标集完全相同**。
+  //
+  // 不把「本插件读不出但 complete=false」当成可接受：那样区外写闸确实参与了，但审批人
+  // 看到的仍是「无法确定该 patch 的目标文件」—— 一条工具会真实执行、含区外目标的 patch
+  // 被显示成解析失败，用户只能盲批。目标集必须真的对得上。
+  // 反向（本插件读得出、上游抛错）不在此列：多认目标只会让审查面变大，方向安全。
+  {
+    const upPatch = await loadDep('@deepseek-ai/dsh-fs-patch')
+    const src = readFileSync(join(ROOT, 'index.js'), 'utf8')
+    // 从源码摘出真身而不是手抄：抄一份就等于又多了第三个解析器，对拍立刻失去意义。
+    const parseOf = (function () {
+      const i = src.indexOf('function parsePatchOperations(args) {')
+      if (i < 0) return null
+      let depth = 0
+      let end = -1
+      for (let k = src.indexOf('{', i); k < src.length; k++) {
+        if (src[k] === '{') depth++
+        else if (src[k] === '}') { depth--; if (depth === 0) { end = k; break } }
+      }
+      if (end < 0) return null
+      const consts = (src.match(/^const PATCH_(?:TOOL|BEGIN|END|ADD|DELETE|UPDATE|MOVE|HEREDOC) = [^\n]+/gm) || []).join('\n')
+      const maxes = 'const PATCH_MAX_OPS = 64\nconst PATCH_MAX_PATH_CHARS = 1024\n'
+      try {
+        return new Function(consts + '\n' + maxes + '\n' + src.slice(i, end + 1) + '\nreturn parsePatchOperations;')()
+      } catch (e) { return null }
+    })()
+    ok('★★ 能从源码摘出 parsePatchOperations 真身用于对拍（改名时变红，不静默跳过）',
+      typeof parseOf === 'function' && typeof upPatch.parsePatch === 'function')
+    if (typeof parseOf === 'function' && typeof upPatch.parsePatch === 'function') {
+      const shapes = {
+        plain: ['*** Begin Patch', '*** Add File: a.txt', '+x', '*** End Patch'],
+        heredoc: ['<<EOF', '*** Begin Patch', '*** Add File: a.txt', '+x', '*** End Patch', 'EOF'],
+        heredocQ: ["<<'EOF'", '*** Begin Patch', '*** Add File: a.txt', '+x', '*** End Patch', 'EOF'],
+        // update 正文里带前导空格的 END 是 context 行（上游 README: "Indented markers
+        // inside updates remain context"），它后面的 add 是**第二个**目标
+        indentedEnd: ['*** Begin Patch', '*** Update File: inside.txt', '@@', '-old', '+new', ' *** End Patch', '*** Add File: b.txt', '+pwn', '*** End Patch'],
+        update: ['*** Begin Patch', '*** Update File: a.txt', '@@', '-a', '+b', '*** End Patch'],
+        multi: ['*** Begin Patch', '*** Add File: a.txt', '+x', '*** Delete File: b.txt', '*** End Patch'],
+      }
+      const pathsOf = (ops) => (ops || []).map((o) => o.kind + ':' + o.path).sort()
+      const bad = []
+      for (const [name, lines] of Object.entries(shapes)) {
+        const text = lines.join('\n')
+        let upOps = null
+        try { upOps = upPatch.parsePatch(text) } catch (e) { upOps = null }
+        if (upOps === null) continue
+        const mine = parseOf({ input: text })
+        const minePaths = mine.ops === null ? null : pathsOf(mine.ops)
+        if (minePaths === null) bad.push(name + ' 上游读得出但本插件读不出')
+        else if (JSON.stringify(minePaths) !== JSON.stringify(pathsOf(upOps))) {
+          bad.push(name + ' 目标集不一致 mine=' + JSON.stringify(minePaths) + ' up=' + JSON.stringify(pathsOf(upOps)))
+        }
+      }
+      ok('★★★ 上游读得出的形态，本插件目标集必须一致（两份解析器不同源即「审 A 写 B」）',
+        bad.length === 0, JSON.stringify(bad))
+    }
+  }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -750,7 +981,10 @@ group('5. 快捷工具：预设默认值参与裁决、显式配置优先、删�
   //          （schedule_edit/schedule_view 新增，schedule_update/schedule_delete 保留）
   // 36 → 37：减去 DSH 不再注册的 5 个 cordis 键（define/run/stop/undefine/inspect_self），
   //          加上 wait_agent、team_task_* 四个、plugin_market —— 净 +1
-  ok('group5: status 下发 quickPreset（37 项：含 schedule 两代键名、子代理协作与插件市场）', presetList.length === 37, 'len=' + presetList.length)
+  // 37 → 35：0.3.0 两项删除 —— working_directory（工具已删）与 cordis_inspect_list /
+  //          cordis_inspect_query（合并成单个 cordis_inspect）净 -2，再加 +1 的新名。
+  ok('group5: status 下发 quickPreset（35 项：含 schedule 两代键名、合并后的 cordis_inspect）',
+    presetList.length === 35, 'len=' + presetList.length)
   ok('group5: quickPreset 与 quickDefaults 键一致', presetList.length > 0 && presetList.every((t) => Object.prototype.hasOwnProperty.call(defaults, t)), JSON.stringify(presetList.filter((t) => !Object.prototype.hasOwnProperty.call(defaults, t))))
   // 9 个权限写工具已移除：它们既不该在预设清单里，也不再是可调用的工具
   const permWrites = presetList.filter((t) => /^perm_/.test(t) && t !== 'perm_status')
@@ -6109,18 +6343,18 @@ group('24. 自动审批（auto）：评审段 / 统一异常路径 / 熔断 / �
 
   // ── A27：持久化决策日志（plugin:permgate/decision）────────────────────────────
   //
-  // 这一组必须用**真 Session**（`Session.create`）：appendPluginRecord 对 receiver 做
-  // 品牌校验，普通对象会抛 "Receiver must be an instance of class Session"。
+  // 这一组必须用**真 Session**：appendPluginRecord 对 receiver 做品牌校验，
+  // 普通对象会抛 "Receiver must be an instance of class Session"。
   // 那条 catch 分支本身也要测（见 ③），但正向验证必须走真对象。
   {
-    const { Session, pluginRecordOf } = await loadDep('@deepseek-ai/dsh-session')
+    const pluginRecordOf = await pluginRecordOfOf()
     // ① 模型放行 → 落一条 via=auto-allow 的记录，且不进模型可见面
     //
     // ⚠️ **不能 await 这条 pre 调用**：模型说 allow 之后还要过沙箱升级闸/计数，
     // 而 mkHostAuto 的兜底是 auto + 回落 ask —— 一旦哪一步落到弹窗，await 会挂成
     // unsettled top-level await（实测踩过）。日志是在 auto 分支**同步写完**的，
     // 故这里只等到记录出现即可，然后照常结案收尾。
-    const session = Session.create('a27-allow')
+    const session = await mkRealSession('a27-allow')
     // 真 Session 没有 header 事件时 requestHeader() 返回 undefined → reviewTarget 的
     // 第 ② 级（会话当前模型）拿不到，会退成 infra-error 回落。补一条初始 header，
     // 让这条用例走「模型真的被调用」的正向路径。
@@ -6131,7 +6365,7 @@ group('24. 自动审批（auto）：评审段 / 统一异常路径 / 熔断 / �
     // 不 await（见上方说明）：这条用例只等到记录出现即可。
     pre({
       name: T, arguments: A, callId: 'c1', token: 't1',
-      agent: { cwd: ws, session },
+      agent: { cwd: ws, session, provider: 'test-provider', model: 'test-model' },
       signal: undefined,
     }, async () => ({ kind: 'allow' }))
     // 等到记录真的写进来（最多 2 秒），不依赖「链路已经结案」
@@ -6162,15 +6396,15 @@ group('24. 自动审批（auto）：评审段 / 统一异常路径 / 熔断 / �
     //
     // 必须自己驱动（不能用 probeAuto）：那个 helper 用的是它内置的普通对象 session，
     // 而 appendPluginRecord 要真 Session 才写得进去 —— 用它会得到「记录为空」的假绿。
-    const { Session, pluginRecordOf } = await loadDep('@deepseek-ai/dsh-session')
-    const session = Session.create('a27-escalate')
+    const pluginRecordOf = await pluginRecordOfOf()
+    const session = await mkRealSession('a27-escalate')
     session.append('request/header', { header: { config: { provider: 'test-provider', model: 'test-model' } } }, { reason: 'initial' })
     const llm = mkLlm(verdict('{"risk":"medium","decision":"escalate","reason":"拿不准"}'))
     const { ws, home, h } = mkHostAuto({ timeoutMs: 3000 }, llm)
     const pre = h.hooks.get('tools/pre-execute')
     const p = pre({
       name: T, arguments: A, callId: 'c1', token: 't1',
-      agent: { cwd: ws, session },
+      agent: { cwd: ws, session, provider: 'test-provider', model: 'test-model' },
       signal: undefined,
     }, async () => ({ kind: 'allow' }))
     let recs = []
@@ -6203,8 +6437,8 @@ group('24. 自动审批（auto）：评审段 / 统一异常路径 / 熔断 / �
   }
   {
     // ⑤ 非 auto 决策**不写**持久化日志（规则 allow/ask/deny 一律不记）
-    const { Session, pluginRecordOf } = await loadDep('@deepseek-ai/dsh-session')
-    const session = Session.create('a27-noauto')
+    const pluginRecordOf = await pluginRecordOfOf()
+    const session = await mkRealSession('a27-noauto')
     const { ws, home, h } = mkHostAuto({}, null)
     const pre = h.hooks.get('tools/pre-execute')
     // 兜底设 ask（mkHostAuto 的默认是 auto），这里显式改成规则 ask
@@ -6212,7 +6446,7 @@ group('24. 自动审批（auto）：评审段 / 统一异常路径 / 熔断 / �
     // 规则 ask 会弹窗 → 不能 await（会挂）；等一小会确认没写记录，然后结案收尾。
     const p = pre({
       name: T, arguments: A, callId: 'c1', token: 't1',
-      agent: { cwd: ws, session },
+      agent: { cwd: ws, session, provider: 'test-provider', model: 'test-model' },
       signal: undefined,
     }, async () => ({ kind: 'allow' }))
     await new Promise((r) => setTimeout(r, 60))
@@ -8121,15 +8355,15 @@ group('24. 自动审批（auto）：评审段 / 统一异常路径 / 熔断 / �
     // （会话日志）是**两份**存储，曾出现过只给其中一份加字段的事故：面板上看得见、
     // 重开会话就没了。这里用真 Session 同时取两份，逐字段比对。
     {
-      const { Session, pluginRecordOf } = await loadDep('@deepseek-ai/dsh-session')
-      const session = Session.create('a52-log')
+      const pluginRecordOf = await pluginRecordOfOf()
+      const session = await mkRealSession('a52-log')
       session.append('request/header', { header: { config: { provider: 'test-provider', model: 'test-model' } } }, { reason: 'initial' })
       const llm = mkLlmEffort(EFFORTS)
       const { ws, home, h } = mkHostAuto({ reasoningEffort: 'min' }, llm)
       // 不 await（模型说 allow 后还要过沙箱闸，await 会挂成 unsettled top-level await）
       pre(h)({
         name: T, arguments: A, callId: 'c1', token: 't1',
-        agent: { cwd: ws, session },
+        agent: { cwd: ws, session, provider: 'test-provider', model: 'test-model' },
         signal: undefined,
       }, async () => ({ kind: 'allow' }))
       let plog = null

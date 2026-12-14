@@ -7,13 +7,29 @@ import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 // 于模块链接期抛 SyntaxError，index.js 一行都不执行 —— 插件整体加载失败（审查、弹窗、
 // 沙箱升级全部消失），appendDecisionLog 里的 typeof 守卫也就永远求值不到。命名空间导入
 // 在同样情形下只拿到 undefined，守卫跳过落盘、审批照常。
-// package.json 的 peer 下界（>=0.2.1-rc）声明了「这个导出从哪版起才有」，但它只是元数据：
-// pnpm 只把它当 unmet peer 警告，装到更旧的宿主上照样加载。所以运行期必须自己容忍缺失。
 //
-// 平台 README 明写「Plugins outside this repository must not call it either」。
-// 这里是有意识的取舍：该函数是平台唯一给插件用的落盘通道，且它写出的记录带 `ignorable`。
-// 平台若移除该导出，守卫会让落盘静默停用、审批照常，已写入的记录仍能被正常读回 —— 故可回退。
+// ⚠️ 来源有**两个**：DSH 0.2.3-alpha.3 把 `appendPluginRecord` / `pluginRecordOf` 从
+// `@deepseek-ai/dsh-session` 迁到了 `@deepseek-ai/dsh-session-store`（见
+// docs/upgrade-guide/v0.2.3-alpha.3/session-store-package）。只认旧来源时，新版宿主上
+// typeof 守卫恒 false —— 不崩、不报错、只是决策日志静默停写；只认新来源时，旧版宿主上
+// **静态 import 会于链接期失败**（那个包还不存在），整个插件加载不起来。
+//
+// 故新来源走**动态 import + 模块级缓存**：包不存在时只是一次 rejected promise，
+// 被吞掉后回落旧来源。不能写成静态 import —— ESM 的静态导入解析失败是链接期错误，
+// 没有任何运行期兜底可用。
 import * as dshSession from '@deepseek-ai/dsh-session'
+// 新来源的模块缓存：'pending' 表示尚未发起解析，对象表示正在解析或已就绪，
+// null 表示不可用（解析失败）。只解析一次：这个值在一次进程生命周期内不会变，
+// 每次审批都重试会反复触发失败路径。
+let dshSessionStore = 'pending'
+function loadSessionStore() {
+  if (dshSessionStore !== 'pending') return dshSessionStore
+  // 先置一个空占位对象，避免并发调用各自发起一次 import（首条审批可能同时到达）。
+  // 解析失败时置 null，之后所有调用直接走旧来源。
+  dshSessionStore = {}
+  import('@deepseek-ai/dsh-session-store').then((m) => { dshSessionStore = m }).catch(() => { dshSessionStore = null })
+  return dshSessionStore
+}
 import { assessCommand, matchCommand, codeLabel, tierLabel, decomposeCommand, segmentLabel, nestedInlineProgram, isDestructiveSegment, canCarryDestructivePayload, isPayloadCarrierLabel, blastRadiusOf, blastRadiusOfCommandPattern, BLAST_ORDER, SHELL_OF_TOOL, DESTRUCTIVE_LABELS, TIERS, GROUP_MEMBERS, AF_STRICTNESS } from './shell-parse.js'
 import { join as pathJoin, resolve as pathResolve, isAbsolute as pathIsAbsolute } from 'node:path'
 import { existsSync as fsExistsSync, readFileSync as fsReadFileSync, readdirSync as fsReaddirSync, unlinkSync as fsUnlinkSync, lstatSync as fsLstatSync, realpathSync as fsRealpathSync } from 'node:fs'
@@ -104,6 +120,50 @@ const AUTO_REVIEW_READY = true
 // `auto` 现在会真的到达 `out()` 参与合并 —— 本表的值因此不是「预留」，而是每次
 // auto 判定都要经过的实际路径。
 const MODE_STRICTNESS = { allow: 0, ask: 1, deny: 2, auto: 1 }
+
+// 动作的**最宽可达落点**序（越大越宽）：回答「A 会不会比 B 放得更宽」。
+//
+// 与 MODE_STRICTNESS 的差别只在 auto 一档，而那正是本表存在的全部理由：
+// MODE_STRICTNESS 把 auto 与 ask 同为 1（那个序是给 doomloop 合并用的，见上方注释），
+// 但 auto 的第一层是**问模型** —— 模型成功放行时无人在环直接放行（落 allow），
+// 而 ask 永远要人点一下。故：
+//   · auto 比 ask 宽：auto 可达 allow，ask 不可达（同一理由见 out() 里
+//     「base=ask 不被 doom=auto 接管」那条例外，那里也是只认这一个方向）；
+//   · auto 比 allow 严：auto 至少还有模型判断与回落值兜底，allow 无条件放行。
+//
+// ⚠️ 光看动作名不够：auto 的**第二层落点**由 autoFallback 决定（`auto/回落 deny` 在
+// 模型失败时就是一次拒绝，`auto/回落 allow` 才是静默放行）。故比较一律走下面的
+// reachOf()，不要直接查本表 —— 直接查会把 `auto/回落 deny` 与 `auto/回落 allow` 当成
+// 同一档，正是「比的是动作档位、不是落点」那个缺陷。
+//
+// 只用于「物化旧键会不会放宽跨层裁决」这一处判据，**不参与 doomloop 合并** ——
+// 那里必须保留 auto 与 ask 同档，否则重复调用的提醒盖不过 auto。
+const ACTION_REACH = { deny: 0, ask: 1, auto: 2, allow: 3 }
+
+// 一条快捷工具配置（或一个动作名）的**可达落点序**。auto 按 autoFallback 细分：
+//   auto/回落 deny  → 略宽于 ask（模型判 allow 时无人在环直接放行；ask 恒要人点一下，
+//                     而模型失败时这一档是拒绝。故它比 ask 宽、比 auto/回落 ask 严）
+//   auto/回落 ask   → 略宽于 ask（模型成功时仍可放行），但比 auto/回落 allow 严
+//   auto/回落 allow → 最宽（模型失败也放行）
+// 回落值缺省 / 非法一律按 ask 算（与 normalizeAutoFallback 的缺省同源，也是 quickAction
+// 交给 decide 之后 pre-execute 的实际折法）。
+//
+// 用 AF_STRICTNESS（allow < ask < deny，回落值专用域）做二级序，**不复用 ACTION_REACH**：
+// 后者含 auto 一档，拿它比回落值没有意义（回落值不可能是 auto）。
+function reachOf(entry) {
+  const action = entry && typeof entry === 'object' ? entry.action : entry
+  if (action !== 'auto') return Object.prototype.hasOwnProperty.call(ACTION_REACH, action) ? ACTION_REACH[action] : ACTION_REACH.ask
+  const raw = entry && typeof entry === 'object' ? entry.autoFallback : undefined
+  const af = typeof raw === 'string' && Object.prototype.hasOwnProperty.call(AF_STRICTNESS, raw) ? raw : 'ask'
+  // auto 的两层合起来：第一层（问模型）可达 allow，故整体比 ask 宽一档；
+  // 回落值再在 auto 这一档内部拉开差距 —— deny 只比 ask 宽半档（模型放行时仍无人在环），
+  // allow 顶到最宽。
+  //
+  // ⚠️ deny **不能**与 ask 同档：同档时「物化不得更宽」的判据（normalizeQuick 的
+  // `mergedReach > reachOf(target)`）会把用户显式设的 ask 判成「不比旧键窄」而物化，
+  // 于是 ask 被静默放宽成 auto/回落 deny —— 模型判 allow 就无人在环放行。
+  return af === 'deny' ? ACTION_REACH.ask + 0.5 : (af === 'allow' ? ACTION_REACH.allow : ACTION_REACH.auto + 0.5)
+}
 
 // ── 动作值的合法性判据（§9A 降级安全）────────────────────────────────────────────
 // 归一化侧原先一律是「不在白名单就丢弃」，这条纪律有两个相反方向的后果：
@@ -278,9 +338,12 @@ const QUICK_DEFAULTS = {
   present: 'allow', exit_plan_mode: 'allow',
   // cordis_inspect_* 是只读检视，维持 allow。
   // 同族的 cordis_define / cordis_run / cordis_stop / cordis_undefine / cordis_inspect_self
-  // 曾在本表里，但 DSH 0.1.7-rc.1 起 dsh-tool-cordis 只注册这两个 inspect_*，动态插件的
-  // 定义与生命周期不再有模型工具（见 REMOVED_STALE_TOOLS）—— 留在表里就是改不动任何东西的行。
-  cordis_inspect_list: 'allow', cordis_inspect_query: 'allow',
+  // 只读检视，维持 allow。
+  //
+  // DSH 0.3.0 把 cordis_inspect_list / cordis_inspect_query 合并成单个 `cordis_inspect`
+  // （见 v0.2.2-rc.3 的 cordis-inspect-tool 指南）。两个旧名进 REMOVED_STALE_TOOLS ——
+  // 留在本表里就是面板上一行改不动任何东西的设置。
+  cordis_inspect: 'allow',
   // 改权限配置类工具（已整体移除）曾一律先问；现仅 perm_status 只读查询，默认放行（想看随时能看）
   // 其余 9 个写工具（perm_set_category / perm_set_fallback / perm_set_editor_kernel /
   // perm_add_exception / perm_remove_exception / perm_set_quick / perm_add_rule /
@@ -300,7 +363,7 @@ const QUICK_DEFAULTS = {
   // 保留 perm_status：只读、不改配置（下发内容含例外 reason/note 与绝对路径，属既有设计），
   // 提供 UI 给不了的对话价值（AI 能回答「为什么这次被拦」「现在是什么配置」）。
   perm_status: 'allow',
-  // plugin_manager 与 cordis_* 同属「管插件」的元操作，且是这一类里权限最大的一个：
+  // plugin_manager 与 cordis_inspect 同属「管插件」的元操作，且是这一类里权限最大的一个：
   // 它能装包（install_bundle 会执行包自带的 install 脚本）、卸包、改插件的启用状态，
   // 还能 set_version_exemption 跳过 DSH 的 peer 兼容校验（工具描述原文即「可能崩溃和数据丢失」）。
   //
@@ -312,33 +375,26 @@ const QUICK_DEFAULTS = {
   // allow，它就会静默放行。
   // 一个能执行安装脚本的工具不该在面板上没有一行自己的设置，故纳入本表。
   //
-  // 注册条件与 cordis_inspect_* 同构 —— 它是 DSH 自带的核心依赖（@deepseek-ai/dsh-plugin-manager，
+  // 注册条件与 cordis_inspect 同构 —— 它是 DSH 自带的核心依赖（@deepseek-ai/dsh-plugin-manager，
   // 被 dsh/dsh-base/dsh-web-app 直接依赖），但注册行 tool-plugin-manager 同样受 agent preset
   // 约束：dsh-base、standard、ptc 三个预设里均为 disabled: true，只有 cordis 预设启用。
-  // 即它在非 cordis 预设下与 cordis_inspect_* 一样是命不中的死键 —— 这既不构成纳入的理由，
+  // 即它在非 cordis 预设下与 cordis_inspect 一样是命不中的死键 —— 这既不构成纳入的理由，
   // 也不构成排除的理由（本表是静态清单、不感知会话选中的 preset）。
   //
   // 存量配置无需迁移：新键缺席时按预设默认值 ask 裁决，与本条加入前的行为完全一致
   // （区别只在于面板上多了一行、用户可以改它）。
   plugin_manager: 'ask',
-  // ── DSH 0.2.1 新增的常驻工具 ────────────────────────────────────────────
-  // working_directory：读或**切换**本会话的当前目录。纳入本表的理由不是它危险，
-  // 而是它**改变后续所有相对路径的解析基准**（见 cwdOf）：放行它等于放行「把工作基准
-  // 挪到任意已存在目录」，此后 write/read 的相对路径都落在新目录下。
-  // 它不写盘，但**不是**只读语义：带 cd 参数时会改变本会话的工作基准（后续相对路径
-  // 按新目录解析）。quickTools 按**工具名**匹配、区分不了「不带 cd 的查询」与「带 cd 的
-  // 切换」，故这条默认 allow 放行的是两者。默认 allow 仍成立：本插件已让 cwd 参与判定
-  // （见 cwdOf / isOutside 的 base），cd 不再让**路径类工具**（read / read_image / edit /
-  // undo / 命令目标）的区外判定 fail-open；改成 ask 的代价是只读查询也弹窗。
-  // ⚠️ 但**不**覆盖 grep / glob：两者在 QUICK_DEFAULTS 里直接 allow、不参与边界判定
-  // （不看 path 参数也不看 cwd，只按工具名匹配），而平台侧 dsh-tool-fs-search 的 workdir
-  // 取自 ctx.workingDirectory.ensure —— cd 之后按新目录搜索，读取面确实变大。要收紧就在
-  // 快捷工具里把 grep / glob 设为 ask / deny —— 这是最直接的一道闸门；更精确的是自定义
-  // 规则（tool: 'grep' / 'glob'，可带 path 定向），它在 decide 里先于快捷工具生效。
-  // working_directory 本身也需要可单独配：进了本表，面板上默认就有这一行，用户能在这里
-  // 直接改它的动作（收紧即 ask / deny），不必为此动兜底策略（那会连整类工具一起改）；
-  // 自定义规则同样可用，且能带参数定向。
-  working_directory: 'allow',
+  // ── working_directory 已从本表移除 ──────────────────────────────────────
+  // DSH 0.2.2-rc.3 起该模型工具被删除（v0.2.2-rc.3 的 working-directory-tool-removed 指南：
+  // 只有 Host 操作能移动会话目录）。键留在表里就是一行改不动任何东西的设置，
+  // 故进 REMOVED_STALE_TOOLS。
+  //
+  // 它原先默认 allow 的理由仍然成立、且仍然需要守着：cwd 参与判定（见 cwdOf / isOutside
+  // 的 base），路径类工具（read / read_image / edit / undo / 命令目标）的区外判定不会因
+  // 目录切换而 fail-open。但 grep / glob **不在**这条保护里 —— 两者在本表直接 allow、
+  // 不看 path 也不看 cwd，而平台侧 dsh-tool-fs-search 的 workdir 取自当前目录，切换之后
+  // 搜索范围确实变大。要收紧就在本表里把 grep / glob 设成 ask / deny，或用带 path 的
+  // 自定义规则（它在 decide 里先于快捷工具生效）。
   // schedule_*：会话内提醒（写入会话日志、按时投递一条 prompt 回来）。不碰文件系统、
   // 不执行命令，属「给本会话加个闹钟」。
   //
@@ -454,13 +510,29 @@ const REMOVED_WRITE_TOOL_SET = new Set(REMOVED_WRITE_TOOLS)
 //     cordis_undefine / cordis_inspect_self；0.1.7-rc.1 起只剩 cordis_inspect_list 与
 //     cordis_inspect_query，动态插件的定义与生命周期改为只经 Plugin Manager 与程序调用方，
 //     不再有模型工具（dsh-cordis-host-runner 的 README 原文即「没有模型工具创建动态定义」）。
-//   · 故在 0.1.7-rc.1 及之后的 DSH 上这五个键都命不中，quickAction 永远走不到它们。
-// 丢弃而不是留着「万一回退到旧 DSH」：这几个工具的能力是「在宿主进程内定义并执行任意代码」，
-// 让一个已经失效的 allow 在回退后复活，正是 issue #3 那条老路；回退到 0.1.0-rc.2 这类
-// 仍注册它们的版本时改走兜底策略（默认 ask），方向安全。代价是有意接受的：那种回退场景下
-// 需要在设置页重新设置这五行。
-const REMOVED_STALE_TOOLS = ['cordis_define', 'cordis_run', 'cordis_stop', 'cordis_undefine', 'cordis_inspect_self']
+//   · 0.3.0 又把 cordis_inspect_list / cordis_inspect_query 合并成单个 cordis_inspect
+//     （v0.2.2-rc.3 的 cordis-inspect-tool 指南），两个旧名同时失效。
+//   · working_directory 在 0.2.2-rc.3 被删除（working-directory-tool-removed 指南）：
+//     只有 Host 操作能移动会话目录，模型不再有这个工具。
+// 丢弃而不是留着「万一回退到旧 DSH」：这几个工具的能力是「在宿主进程内定义并执行任意代码」
+// 或「改变后续相对路径的解析基准」，让一个已经失效的 allow 在回退后复活，正是 issue #3
+// 那条老路；回退到仍注册它们的版本时改走兜底策略（默认 ask），方向安全。代价是有意接受的：
+// 那种回退场景下需要在设置页重新设置这几行。
+//
+// ⚠️ 丢弃只对「allow 残留」是收紧。**deny/ask 残留被丢弃是放宽** —— 新名不在配置里时按
+// QUICK_DEFAULTS 裁决，而 cordis_inspect 的默认值是 allow：用户显式拦过只读检视，升级后
+// 反而无弹窗执行，面板上旧行消失、新行显示 allow，看不出「原来的拒绝被丢了」。
+// 能推出新值的旧键由 QUICK_MERGED_STALE_TOOLS 在丢弃前把更严的那个并进新名（判据见
+// normalizeQuick）；推不出的（define/run/stop/undefine/inspect_self/working_directory 是
+// 另一些工具、已整体消失）仍直接丢弃，回退场景改走兜底 ask。
+const REMOVED_STALE_TOOLS = ['cordis_define', 'cordis_run', 'cordis_stop', 'cordis_undefine', 'cordis_inspect_self',
+  'cordis_inspect_list', 'cordis_inspect_query', 'working_directory']
 const REMOVED_STALE_TOOL_SET = new Set(REMOVED_STALE_TOOLS)
+// 旧键 → 承接同一能力的新键。只有这一对能推：0.3.0 的 cordis_inspect 就是 list + query
+// 的合并，两个旧键各自设过的动作对新名都成立，故「取更严者」不改变任何一侧的授权面
+// （deny 不会越界到用户没拦过的东西，allow 也不会凭空扩大）。
+// 与 QUICK_LEGACY_ALIASES 的区别正在这里：那条是「两个**不同**工具的值推不出合并后的值」。
+const QUICK_MERGED_STALE_TOOLS = { cordis_inspect_list: 'cordis_inspect', cordis_inspect_query: 'cordis_inspect' }
 // 这里曾有一张 QUICK_LEGACY_ALIASES（旧键 → 新键，写入侧单向同步），已删除。
 // 它建立在「两代键是同一个工具、只是改名」这个错误前提上：新版 schedule_edit 的
 // update 与 delete 两个 action 分别来自旧版两个**不同**工具，任一旧键的值都推不出它的值。
@@ -494,6 +566,33 @@ const FILE_READ_TOOLS = { read: 1 }
 // 老配置升级后读图会先询问（v1 的 locked 配置保持 deny），是否放宽由用户自己决定。
 const FILE_IMAGE_TOOLS = { read_image: 1 }
 const FILE_WRITE_TOOLS = { write: 1, edit: 1 }
+// apply_patch 是**一次调用改多个文件**的写工具：patch 文本里每个 `*** Add/Update/Delete File:`
+// 与 `*** Move to:` 都是一个落盘目标，参数里没有单一 file_path。它必须进写类，否则
+// `isFileWrite` 返回 false → 落兜底策略，而兜底一旦放宽为 allow/auto，删改任意文件
+// 就同时跳过 edit 分类与区外写闸（fail-open）。
+//
+// 路径只能从 patch 文本里解析，且解析必须与工具侧的解析器**同源**：两边对同一段 patch
+// 读出不同的文件集，等于审 A 写 B。故这里按 dsh-fs-patch 的 parse.ts 文法复刻
+// （BEGIN/END 包裹、`@@` 与 `*** End of File` 只影响 hunk、Add 的内容行以 `+` 开头），
+// 且**有意不做容错**：读不出路径时返回 null（不是空数组），调用方据此按「无法确定目标」
+// 从严处理，而不是当成「没有路径要审」。
+const PATCH_TOOL = 'apply_patch'
+const PATCH_BEGIN = '*** Begin Patch'
+const PATCH_END = '*** End Patch'
+const PATCH_ADD = '*** Add File: '
+const PATCH_DELETE = '*** Delete File: '
+const PATCH_UPDATE = '*** Update File: '
+const PATCH_MOVE = '*** Move to: '
+// heredoc 包装：上游 parse.ts 的 patchLines 在 BEGIN 判定**之前**剥掉这三种首行
+// （`lines.slice(1, -1)`），README 也把 `<<EOF` / `<<'EOF'` / `<<"EOF"` 列为 accepted
+// 且明确「without shell evaluation」。不认它就会把一条工具侧会正常执行的 patch
+// 判成「文法不符」—— 见 parsePatchOperations 顶部对这类误判的说明。
+const PATCH_HEREDOC = ['<<EOF', "<<'EOF'", '<<"EOF"']
+// 解析结果上限：单条 patch 的路径数直接决定弹窗参数区的行数与候选数，而 patch 文本
+// 完全由模型生成（无上界）。超出即判「无法确定目标」，不静默截断 —— 截断会让
+// 后半段路径既不进判定也不进弹窗，正是本函数要防的那类 fail-open。
+const PATCH_MAX_OPS = 64
+const PATCH_MAX_PATH_CHARS = 1024
 // 命令工具 → shell 方言：由 shell-parse.js 的 SHELL_OF_TOOL 派生（单一来源），
 // 避免「哪些工具是命令工具」与「它属于哪个 shell」两份定义在新增工具时漂移。
 const COMMAND_TOOLS = {}
@@ -538,6 +637,260 @@ const FILE_INSERT_TOOLS = { insert: 1 }
 // 有意不校验这两个参数的类型：形状畸形时仍按写文件拦住（fail-closed），否则一个
 // insert_line:"1" 的畸形调用就能绕过 edit 分类的拒绝例外、掉到兜底策略上。
 // 未装该插件时这个名字根本不存在，判定永不触发 —— 不构成对它的依赖。
+// apply_patch 的操作解析：返回 `{ ops, complete }`。
+//   · `ops` 是 `[{ kind, path, moveTo?, content?, hunks? }]`，读不出目标时是 **null**
+//     （不是空数组 —— 空数组会被读成「这条 patch 不碰任何文件」）；
+//   · `complete === false` 表示「这份 ops **不是**工具侧会看到的全部目标」，调用方必须
+//     按「可能有未知的区外目标」处置（把区外写闸并进判定）。两种来源：
+//       - 文法/参数读不懂（ops 为 null）；
+//       - 超出本插件的 ops 数或路径长度上限（工具侧没有这两个上限）。
+//
+// ⚠️ 这里**不能**再细分「文法不符 = 工具侧会拒绝、没有写入」。本函数是上游 parse.ts 的
+// **独立复刻**，两者必然有文法差异，而差异的方向是双向的：上游接受、我们读不懂时（实测
+// 两类：heredoc 包装、update 正文里以空格开头的 `*** End Patch`），把「读不懂」当成
+// 「工具会拒绝」就是让一条会真实写入的 patch 绕过区外写闸 —— 后者更隐蔽，我们会解析
+// **成功**并给出一个看似合理的区内目标，审批人看到的是一个具体的、合理的文件。
+// 故判据只能是「目标集是否完整」，不能是「我们读不读得懂」。`complete` 因此也覆盖
+// 解析成功但可能漏目标的情形（见函数末尾对 END 之后残段的处置）。
+//
+// 只认工具侧文法里那五个行首标记，且**必须按行首整行匹配**：patch 的 hunk 内容行可以
+// 是任意文本（`+*** Delete File: x` 是一行新增内容，不是删除指令）。工具侧解析器的做法是
+// 按「当前 operation 的 kind」分派（add 只吃 `+` 行，update 只吃 hunk 行），这里复刻同一
+// 顺序：一旦进入某个 operation 的正文，后续行只有在匹配到下一个标记时才切换 —— 而 hunk
+// 正文里以 ` ` / `+` / `-` 开头的行永远不可能是标记（标记以 `***` 开头），故不会误判。
+//
+// 为什么把 hunk 也解析出来（而不是只取路径）：详情面板要对 update 生成**真实的**行级 diff，
+// 那需要 old/new 两侧内容。只给路径的话面板只能退回「无法生成对比」，而一次改多文件的
+// 调用恰恰最需要看清楚改了什么。
+function parsePatchOperations(args) {
+  const fail = () => ({ ops: null, complete: false })
+  try {
+    if (!args || typeof args !== 'object') return fail()
+    const text = args.input
+    if (typeof text !== 'string' || !text) return fail()
+    const lines = text.split(/\r?\n/)
+    // 首尾包裹判定与工具侧一致：允许整体前后空白。不做这一步的话，一个前后带空行的
+    // 合法 patch 会被判成「解析失败」→ 从严拦截，而工具侧照常执行 —— 用户看到
+    // 「无法确定目标」的弹窗却拦不住真实写入。
+    let start = 0
+    let end = lines.length
+    while (start < end && lines[start].trim() === '') start++
+    while (end > start && lines[end - 1].trim() === '') end--
+    if (end - start < 2) return fail()
+    // heredoc 包装：上游在 BEGIN 判定之前先剥掉首尾行。与上游同判据 —— 首行必须**精确**
+    // 等于三种写法之一（上游用的是 `includes`，不 trim），尾行以 EOF 结尾，且至少 4 行。
+    if (PATCH_HEREDOC.indexOf(lines[start]) !== -1 && lines[end - 1].trim().endsWith('EOF') && end - start >= 4) {
+      start += 1
+      end -= 1
+      if (end - start < 2) return fail()
+    }
+    if (lines[start].trim() !== PATCH_BEGIN || lines[end - 1].trim() !== PATCH_END) return fail()
+    const ops = []
+    let cur = null
+    // 已遇到 END 之后的残段标记：END 之后还有非空内容时，工具侧会判「Unexpected content
+    // after '*** End Patch'」（parse.ts 的 `ended` 分支），但**只到那一行为止**——它不会
+    // 因此忽略前面已经解析出的 op。这里不提前 return，而是记下来继续扫：既能像上游一样
+    // 认出后续 header（若上游对某些形态放行），也不会因为早退而漏掉它们。
+    let sawEnd = false
+    for (let i = start + 1; i < end - 1; i++) {
+      const raw = lines[i]
+      // ── header 的 trim 口径必须按「当前 operation 的 kind」分派（与上游 parse.ts:147 同）──
+      // update 模式用 trimEnd、其余用 trim。差别就是形态 B：` *** End Patch`（前导空格）
+      // 在 update 正文里是 **context 行**，上游 README 写明 "Indented markers inside
+      // updates remain context"。用 trim 判 END 会在这里提前 break —— 解析**成功**、
+      // 却漏掉 END 之后的所有目标，于是「审 A 写 B」：弹窗列出一个合理的区内文件，
+      // 工具照常写入其后的区外文件。这比「读不出目标」隐蔽得多。
+      const trimmed = (cur && cur.kind === 'update' && i !== end - 1) ? raw.trimEnd() : raw.trim()
+      if (trimmed === PATCH_END) {
+        // 末行（end-1）之外出现的 END：之后只允许空白（上游 `ended` 分支）。
+        sawEnd = true
+        continue
+      }
+      if (sawEnd && raw.trim() !== '') {
+        // END 之后仍有内容。工具侧会拒绝这条 patch，但**它已经读到的 op 不会被撤销**，
+        // 而我们对「它到底读到哪」没有把握 —— 标记目标集不完整，让区外写闸参与。
+        return { ops: null, complete: false }
+      }
+      // END 之后的空白行：上游 `ended` 分支直接 continue（`if (trim(line.text) !== '')
+      // throw` 之后无条件跳过），**不进 readUpdate**。故这里也不许落到下面的正文分派：
+      // update 正文会把空行当 context，那会让「END 之后的残段」多读一行。
+      if (sawEnd) continue
+      const c0 = raw.charCodeAt(0)
+      // Add 的正文：以 `+` 开头的行一律是内容（含 `+*** Delete File: x`）。
+      if (cur && cur.kind === 'add') {
+        if (c0 === 43) { cur.content += raw.slice(1) + '\n'; continue }
+        // 非 `+` 行：落到下面的标记识别（工具侧同样如此，add 的正文到此结束）。
+      }
+      // Update 的 hunk 正文：` ` / `+` / `-` 开头的行，以及 `@@` / `*** End of File` 锚点。
+      if (cur && cur.kind === 'update') {
+        // '*** End of File' 之后的空白行在上游被**整行忽略**，且这条判定排在 marker 判定
+        // 之前、判据是 trimEnd 后的空串（readUpdate 开头 `previous?.isEndOfFile` 分支）。
+        // 故它必须挡在下面所有分支之前：tab / NBSP 这类「trimEnd 后为空但首字符不是空格」
+        // 的行在 EOF 之后是**忽略**，不是「读不懂」—— 若让它落到正文判据的 fail 上，就会
+        // 把一条上游会正常执行的 patch 判成解析失败。
+        const lastHunk = cur.hunks[cur.hunks.length - 1]
+        if (lastHunk && lastHunk.isEndOfFile && trimmed === '') continue
+        if (trimmed === '@@' || trimmed.startsWith('@@ ')) {
+          const h = { lineNumber: i + 1, oldLines: [], newLines: [], isEndOfFile: false }
+          if (trimmed.length > 3) h.context = trimmed.slice(3)
+          cur.hunks.push(h)
+          continue
+        }
+        if (trimmed === '*** End of File') {
+          const h = cur.hunks[cur.hunks.length - 1]
+          if (h) h.isEndOfFile = true
+          continue
+        }
+        // 正文行的判据与上游 readUpdate **同源**：空串，或**原始首字符**是 ' ' / '+' / '-'。
+        // 上游原文是 `if (line.text !== '' && prefix !== ' ' && prefix !== '+' && prefix !==
+        // '-') throw`，判的是原始首字符，与 trimEnd 无关（trimEnd 只用于判 @@ / EOF /
+        // marker）。故这里必须用 `raw`：用 `trimmed`（trimEnd 后）会把 tab、垂直制表、
+        // 换页、NBSP、全角空格等「trimEnd 后为空、但首字符不是空格」的行也当成 context，
+        // 而上游对它们一律抛 ParsePatchError（工具侧不执行）—— 预览说会写、实际什么都没
+        // 写，与「少读一行」是同一个病的反方向。
+        //
+        // 裸空行（raw === ''）必须收下：上游对 `line.text === ''` 走 context 分支（README
+        // 原文 "a bare empty line is empty context"），oldLines/newLines 各收一个空串。
+        // 丢掉它会少一行 oldLines：文件对应位置有空行时预览判「该 patch 将失败」（工具侧
+        // 照常写入），或匹配到别处（把改动画在错误位置）—— 预览结论与实际落盘相反。
+        if (raw === '' || c0 === 32 || c0 === 43 || c0 === 45) {
+          let h = cur.hunks[cur.hunks.length - 1]
+          if (!h) { h = { lineNumber: i + 1, oldLines: [], newLines: [], isEndOfFile: false }; cur.hunks.push(h) }
+          const content = raw.slice(1)
+          if (c0 === 43) h.newLines.push(content)
+          else if (c0 === 45) h.oldLines.push(content)
+          else { h.oldLines.push(content); h.newLines.push(content) }
+          continue
+        }
+        // update 正文里「trimEnd 后为空、但首字符不在白名单」的行（tab / NBSP / 全角空格…）：
+        // 上游 readUpdate 对它们抛 ParsePatchError，工具侧不执行整条 patch。静默跳过会让
+        // 预览画出一份根本不会落盘的 diff（「预览说会写、实际没写」），故与上游一致地判
+        // 「读不懂」—— ops 置 null、complete 置 false，由调用方按「可能有未知区外目标」处置。
+        if (trimmed === '') return fail()
+      }
+      const isAdd = trimmed.startsWith(PATCH_ADD)
+      const isDelete = trimmed.startsWith(PATCH_DELETE)
+      const isUpdate = trimmed.startsWith(PATCH_UPDATE)
+      const isMove = trimmed.startsWith(PATCH_MOVE)
+      if (isMove) {
+        // Move 是紧随其后的那个 update 的目的地。工具侧要求它出现在该 update 的第一条
+        // 标记行；这里放宽为「有当前 update 就记下」—— 多认一条移动目标只会让审查面
+        // 变大（多审一个路径），方向安全。
+        const dest = trimmed.slice(PATCH_MOVE.length)
+        if (!dest) return fail()
+        if (dest.length > PATCH_MAX_PATH_CHARS) return fail()
+        if (cur && cur.kind === 'update' && cur.moveTo === undefined) cur.moveTo = dest
+        else return fail()
+        continue
+      }
+      if (!isAdd && !isDelete && !isUpdate) {
+        // 既不是标记也不是已知正文。工具侧在这里会抛 PatchParseError，但**判据不能是
+        // 「工具会拒绝」**：两份解析器独立实现，我们读不懂不等于它读不懂（见函数头）。
+        // 故标记目标集不完整，由调用方按「可能有未知区外目标」处置。
+        if (trimmed === '') continue
+        return fail()
+      }
+      const kind = isAdd ? 'add' : (isDelete ? 'delete' : 'update')
+      const head = isAdd ? PATCH_ADD : (isDelete ? PATCH_DELETE : PATCH_UPDATE)
+      const p = trimmed.slice(head.length)
+      if (!p) return fail()
+      if (p.length > PATCH_MAX_PATH_CHARS) return fail()
+      cur = kind === 'add'
+        ? { kind, path: p, content: '' }
+        : (kind === 'update' ? { kind, path: p, hunks: [] } : { kind, path: p })
+      ops.push(cur)
+      if (ops.length > PATCH_MAX_OPS) return fail()
+    }
+    // update 必须至少有一个非空 hunk（工具侧 ensureUpdate 的判据）：没有 hunk 的 update
+    // 在工具侧整条 patch 失败，这里同样判「无法确定目标」而不是当成「空操作」放过。
+    for (const op of ops) {
+      if (op.kind !== 'update') continue
+      const last = op.hunks[op.hunks.length - 1]
+      if (!last || (last.oldLines.length === 0 && last.newLines.length === 0)) return fail()
+    }
+    // `complete` 表达的是「这份 ops 是不是工具侧会看到的全部目标」。走到这里没有读不懂的
+    // 行，剩下的唯一风险是**没走到**的行（end 之后的包裹尾部被外层 trim 吃掉了，与上游
+    // 同口径）。故此处判 true。
+    return { ops: ops.length ? ops : null, complete: ops.length > 0 }
+  } catch (e) { return { ops: null, complete: false } }
+}
+
+// apply_patch 的 hunk 应用：复刻 dsh-fs-patch 的 applyHunks（seek_sequence 的四轮归一化
+// 匹配 + EOF 尾锚）。**不 import 那个包**：它不在 profile 的解析路径上（`@deepseek-ai/dsh-*`
+// 里只有一部分被 link 进 profiles/node_modules），静态 import 会让整个插件在链接期失败。
+//
+// 与上游的差异只有一处：上游对 `context` 锚点先定位再在其后搜索，这里按同样的顺序做，
+// 但把「找不到」当成失败返回（不产出半成品文本）—— 预览必须与实际写入一致，
+// 一个「差不多」的 diff 会让审批人按错误的内容判断。
+const PATCH_MATCH_PASSES = [
+  (v) => v,
+  (v) => v.replace(/\s+$/, ''),
+  (v) => v.replace(/^\s+/, '').replace(/\s+$/, ''),
+  (v) => v.replace(/^\s+/, '').replace(/\s+$/, '')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/[\u2018-\u201B]/g, "'")
+    .replace(/[\u201C-\u201F]/g, '"')
+    .replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, ' '),
+]
+function patchSeek(lines, pattern, from, eof) {
+  if (pattern.length === 0) return from
+  if (pattern.length > lines.length) return -1
+  const last = lines.length - pattern.length
+  const first = eof ? last : from
+  for (const norm of PATCH_MATCH_PASSES) {
+    const want = pattern.map(norm)
+    for (let i = first; i <= last; i++) {
+      let ok = true
+      for (let k = 0; k < want.length; k++) {
+        if (norm(lines[i + k]) !== want[k]) { ok = false; break }
+      }
+      if (ok) return i
+    }
+  }
+  return -1
+}
+// 返回应用后的文本，失败返回 null（不返回部分结果）。
+function patchApplyHunks(before, hunks) {
+  try {
+    const original = String(before).split('\n')
+    if (original[original.length - 1] === '') original.pop()
+    const repl = []
+    let at = 0
+    for (const h of hunks) {
+      if (h.context !== undefined) {
+        const found = patchSeek(original, [h.context], at, false)
+        if (found < 0) return null
+        at = found + 1
+      }
+      if (h.oldLines.length === 0) {
+        const start = original[original.length - 1] === '' ? original.length - 1 : original.length
+        repl.push({ start, len: 0, lines: h.newLines })
+        continue
+      }
+      let pattern = h.oldLines
+      let newLines = h.newLines
+      let found = patchSeek(original, pattern, at, h.isEndOfFile)
+      if (found < 0 && pattern[pattern.length - 1] === '') {
+        pattern = pattern.slice(0, -1)
+        if (newLines[newLines.length - 1] === '') newLines = newLines.slice(0, -1)
+        found = patchSeek(original, pattern, at, h.isEndOfFile)
+      }
+      if (found < 0) return null
+      repl.push({ start: found, len: pattern.length, lines: newLines })
+      at = found + pattern.length
+    }
+    // 稳定排序：同一插入点保持 patch 里的先后顺序。
+    repl.sort((a, b) => a.start - b.start)
+    let out = original
+    for (let i = repl.length - 1; i >= 0; i--) {
+      const r = repl[i]
+      out = out.slice(0, r.start).concat(r.lines, out.slice(r.start + r.len))
+    }
+    if (out[out.length - 1] !== '') out.push('')
+    return out.join('\n')
+  } catch (e) { return null }
+}
+
 function isFileInsert(name, args) {
   if (!FILE_INSERT_TOOLS[name]) return false
   try {
@@ -548,9 +901,16 @@ function isFileInsert(name, args) {
   } catch (e) { return false }
 }
 
-// 文件写工具判定：write/edit 原生工具、insert（dsh-fs-encoding），或 str_replace_editor 的写命令
+// apply_patch 的落盘目标（绝对化后）在 apply() 内定义 —— 绝对化要复用那里的 absTargetOf。
+
+// 文件写工具判定：write/edit 原生工具、insert（dsh-fs-encoding）、apply_patch（多文件），
+// 或 str_replace_editor 的写命令。
+//
+// apply_patch 的判据是**工具名**，不看 args：参数畸形（缺 input、非字符串）时仍要判成写类，
+// 否则一条 `{input: 123}` 的畸形调用会绕过 edit 分类的拒绝例外掉到兜底策略上（fail-open）。
 function isFileWrite(name, args) {
   if (FILE_WRITE_TOOLS[name]) return true
+  if (name === PATCH_TOOL) return true
   if (isFileInsert(name, args)) return true
   if (name !== 'str_replace_editor') return false
   return !!SRE_WRITE_CMDS[sreCommand(args)]
@@ -1054,6 +1414,10 @@ export default {
     const disposers = []
     const onDispose = (fn) => disposers.push(fn)
     ctx.effect(() => () => { for (let i = disposers.length - 1; i >= 0; i--) { try { disposers[i]() } catch (e) {} } })
+    // 预热决策日志的新落盘通道（dsh-session-store 的动态 import）：插件加载时发起一次，
+    // 等到第一条 auto 决策到达时通常已解析完成。不预热的话，进程启动后第一条记录
+    // 会因模块仍在解析而丢失 —— 那正是「日志里少了一条」这种最难发现的缺陷。
+    loadSessionStore()
 
     // 部署级工作区根（无会话可依时的回落）。必须保证非空：isOutside 对空根判定为
     // 「非工作区外」，会让工作区外路径跳过目录闸（fail-open）。sp.workspaceRoot 理论上
@@ -1228,13 +1592,34 @@ export default {
     }
 
 
-    // 路径规范化单点：相对路径先按 root 绝对化，再折叠 .. 与重复分隔符。
+    // 路径规范化单点：`~` 前缀展开 → 相对路径按 root 绝对化 → 折叠 .. 与重复分隔符。
     // glob/norm/globToRegExp 都不折叠 ..，仅规范化写入侧会让例外永不命中参数原文。
     // root 由调用方显式传入（见 rootOf 注释）：这是「同一条例外在三处同答案」的前提，
     // 否则判重、写入、匹配会各自按不同的根绝对化。
+    //
+    // `~` 展开必须与工具侧 dsh-fs-local 的 expandHomePrefix 同口径（`~` / `~/` 各平台
+    // 展开，`~\` 只在 Windows 展开，`~user` 是他人家目录、保持字面）。不展开时 `~/x` 会被
+    // 拼成 `<cwd>/~/x` 判为区内，而工具侧实际写 `os.homedir()/x` —— 区外写闸整条跳过，
+    // 弹窗与 diff 预览显示的也是那个不存在的路径（审 A 写 B）。
+    //
+    // 展开排在 glob/URL 判据**之前**：`~` 只指家目录，不存在「任意目录」语义，故展开不改变
+    // 匹配范围（`~/*.log` 变成 `<home>/*.log` 仍覆盖家目录下所有 .log）。排在后面时
+    // `~/a*b.txt` 会走 glob 分支原样返回 —— 而 patch 目标里 `*` 是字面文件名，工具侧照样
+    // 展开并写入家目录，那条路径又落回「判区内、实际写家目录」。
+    //
+    // 前缀判据按**原文**取，不能按 norm 之后的结果：norm 会把 `\` 归一成 `/`，
+    // 那样 POSIX 上的 `~\x`（上游保持字面的合法文件名）会被误当成家目录前缀。
     function normAbsPath(p, root) {
-      const s = norm(p)
+      const raw = String(p)
+      let s = norm(raw)
       if (!s) return s
+      if (raw === '~' || raw.indexOf('~/') === 0 || (process.platform === 'win32' && raw.indexOf('~\\') === 0)) {
+        // 取不到家目录时保持字面：与上游同样解析不出，工具侧那次调用会报错而不是写盘
+        try {
+          const home = String(osHomedir() || '')
+          if (home) s = norm(home + raw.slice(1))
+        } catch (e) {}
+      }
       // glob 不是文件路径：绝对化会改变匹配范围（`**/*.env` 会被拼成 `X:/ws/**/*.env`，
       // 从「任意目录」缩成「仅工作区内」），故只做斜杠归一，不绝对化也不折叠 ..。
       // 与 hasGlobMeta 同口径：只认 * 与 ?（[ ] 在 globToRegExp 里是字面量，不是通配符）。
@@ -1253,6 +1638,35 @@ export default {
     // 与面板/工具入口写入的相对路径或含 .. 原文会被当成两条不同例外。
     function pathKey(p, root) {
       return normPathKey(normAbsPath(p, root))
+    }
+
+    // apply_patch 的落盘目标（绝对化）。解析不出时 targets 为 null —— 调用方按「目标未知」
+    // 从严处理。相对路径按**当前目录**解析，与工具侧一致（schema 原文：Paths are relative
+    // to the Session working directory）。
+    //
+    // `complete` 随目标一起返回：它回答「这份目标集是不是工具侧会碰的全部文件」。为 false
+    // 时调用方必须把区外写闸并进判定（见 parsePatchOperations 函数头：本插件读不懂不等于
+    // 工具侧会拒绝，两份解析器独立实现）。
+    //
+    // update 带 Move to 时产出**两个**目标：源文件被读、目标文件被写，只审其中一个等于
+    // 放过另一半。两个都按 edit 分类判，取更严者 —— 区外判定也各自做（源在区内、
+    // 目标在区外是常见情形，合并成一条就漏了区外那道闸）。
+    function patchTargetsOf(args, cwd) {
+      const parsed = parsePatchOperations(args)
+      const ops = parsed.ops
+      if (!ops) return { targets: null, complete: false }
+      const out = []
+      for (const op of ops) {
+        const abs = absTargetOf(op.path, cwd)
+        if (typeof abs !== 'string' || !abs) return { targets: null, complete: false }
+        out.push({ kind: op.kind, path: abs })
+        if (op.moveTo) {
+          const dest = absTargetOf(op.moveTo, cwd)
+          if (typeof dest !== 'string' || !dest) return { targets: null, complete: false }
+          out.push({ kind: 'update', path: dest })
+        }
+      }
+      return { targets: out, complete: parsed.complete === true }
     }
 
     function safeJson(v) {
@@ -1640,14 +2054,46 @@ export default {
       return out
     }
 
+    // 快捷工具表里对某个工具名的**首条命中条目**。quickAction、normalizeQuick 的跨层闸与
+    // 同层闸共用这一份，三处必须是同一条判据 —— 否则会出现「这里以为全局是 deny、实际
+    // 返回的是另一条」的错配（quickAction 的 gFirst 注释已写明这一点）。
+    //
+    // 跳过 inherit：那是「本层没表态」，quickAction 在项目层与全局层都跳过它。
+    // 按 matchGlob 匹配，故 `cordis_*` / `*` 这类 glob 键与精确键一视同仁 —— 全局用 glob
+    // 写拒绝是面板与自定义规则都支持的正常用法，只看精确同名键会让判据对它们整个失效。
+    // 返回整条 `{ action, autoFallback }`：auto 的**第二层落点**由 autoFallback 决定，
+    // 只取 action 会让「auto/回落 allow」与「auto/回落 deny」比不出宽严。
+    // action 可能是未知动作（quickAction 会交给 yieldsToGlobalBareDeny 处置），也可能是 null（无命中）。
+    function quickFirstEntry(map, name) {
+      if (!map || typeof map !== 'object') return null
+      for (const k of Object.keys(map)) {
+        const v = map[k]
+        const action = v && typeof v === 'object' ? v.action : v
+        if (action !== 'inherit' && matchGlob(k, name)) {
+          return { action, autoFallback: v && typeof v === 'object' ? v.autoFallback : undefined }
+        }
+      }
+      return null
+    }
+    function quickFirstAction(map, name) {
+      const e = quickFirstEntry(map, name)
+      return e ? e.action : null
+    }
+
     // 丢弃已移除工具名的残留键（理由见 REMOVED_WRITE_TOOLS / REMOVED_STALE_TOOLS）。
     // 只删这两份精确名单，用户手填的自定义工具名不受影响。
     // stats.dropped 累计丢弃的键数，供 load 判断是否需要落盘 —— 不落盘的话磁盘上一直留着
     // 这些键，而下次加载又要再丢一遍；且任何一次无关写盘都会把它们原样写回去。
-    function normalizeQuick(q, stats) {
+    //
+    // upper：**上层**的 quickTools（项目层传 global.quickTools，全局层不传）。合并旧键时
+    // 需要它来判断「搬过去会不会放宽跨层裁决」——理由见下面的循环。
+    function normalizeQuick(q, stats, upper) {
       const out = {}
       if (!q || typeof q !== 'object') return out
-      for (const k of Object.keys(q)) {
+      // 键序即优先级（quickFirstEntry / quickAction 都是首条命中即返回），故留一份原始键序：
+      // 下面物化旧键时，新键要按旧键原来的位置插回去，不能统一追加到末尾（理由见末尾那段）。
+      const qKeys = Object.keys(q)
+      for (const k of qKeys) {
         if (REMOVED_WRITE_TOOL_SET.has(k) || REMOVED_STALE_TOOL_SET.has(k)) {
           if (stats) stats.dropped++
           continue
@@ -1655,7 +2101,95 @@ export default {
         const e = normalizeQuickEntry(q[k])
         if (e) out[k] = e
       }
-      return out
+      // 能推出新值的旧键（QUICK_MERGED_STALE_TOOLS）：丢弃前把**更严**的那个并进新键。
+      //
+      // 不并的话，丢弃 deny 就是把用户的显式拒绝放宽成新名的预设默认值（cordis_inspect
+      // 默认 allow）—— 与「丢弃 allow 残留」方向相反，而面板上旧行消失、新行显示 allow，
+      // 用户看不到原来的拒绝已被丢弃。
+      //
+      // 判据只有一条：**物化不得比「不物化时的落点」更宽**；同层多个旧键之间取更严。
+      //
+      // 比较一律走 reachOf（动作 + autoFallback 一起算），不能拿动作字符串直接查
+      // ACTION_REACH：两处都会错。
+      //   · 未知动作（`denny`）与 inherit 不在表里，直接查会让判据整个短路、旧键无条件
+      //     覆盖 —— 未知动作在 pre-execute 折 ask（knownAction 单点），inherit 在本层是
+      //     「穿透上层」；
+      //   · auto 的**第二层落点**由 autoFallback 决定。只比 action 会把 `auto/回落 deny`
+      //     与 `auto/回落 allow` 当成同一档 —— 前者模型失败即拒绝，后者静默放行，两者
+      //     宽严不同。实测过的放宽方向：全局 `auto/回落 deny` + 项目层旧 `auto/回落 allow`
+      //     时不物化落 deny，物化后落 allow。
+      //
+      // 「不物化时的落点」与 quickAction 的取值链同源：
+      //   本层已知动作 → 本层 inherit / 缺省则穿透上层 → 预设默认（再没有则 ask）。
+      // 上层的取法同样是 quickFirstEntry（含 glob 匹配与 autoFallback），未知动作同样经
+      // knownAction 折 ask。
+      //
+      // 旧值本身的两道前置：必须是已知动作（未知值 / inherit 推不出新值 —— 与删掉
+      // QUICK_LEGACY_ALIASES 同一条理由），且比 allow 严（allow 与预设默认等价，
+      // 物化只会把推导值变成「用户表态」）。
+      //
+      // 遍历顺序无关：这里读的是原始 q，与 out 的构建顺序解耦；已物化的值另存 placedOf，
+      // 故循环中 out 始终是用户**原本**写的那张表，基准不会被自己污染。
+      const presetOf = (k) => (Object.prototype.hasOwnProperty.call(QUICK_DEFAULTS, k) ? QUICK_DEFAULTS[k] : 'ask')
+      // newKey → { entry, at }。at 是**被采纳的那条旧键**在 qKeys 里的位置：
+      // 物化只改名字、不改优先级，故新键要按这个位置插回去（理由见循环末尾的插入段）。
+      const placedOf = {}
+      for (const oldKey of Object.keys(QUICK_MERGED_STALE_TOOLS)) {
+        if (!Object.prototype.hasOwnProperty.call(q, oldKey)) continue
+        const merged = normalizeQuickEntry(q[oldKey])
+        if (!merged) continue
+        if (!Object.prototype.hasOwnProperty.call(ACTION_REACH, merged.action)) continue
+        if (ACTION_REACH[merged.action] >= ACTION_REACH.allow) continue
+        const newKey = QUICK_MERGED_STALE_TOOLS[oldKey]
+        // 上层对该工具的落点（quickAction 的首条命中 + 未知折 ask + 缺省取预设）。
+        // 保留整条条目而不是只取 action：auto 的第二层落点由 autoFallback 决定。
+        const upEntry = upper ? quickFirstEntry(upper, newKey) : null
+        const upTarget = upEntry === null
+          ? { action: presetOf(newKey) }
+          : { action: knownAction(upEntry.action), autoFallback: upEntry.autoFallback }
+        // 本层原本的落点：**按首条命中取，不是只查精确同名键**。
+        // quickAction 在本层同样是「首条命中即返回」，故用户写在更前面的 glob（`*` / `cordis_*`）
+        // 就是这个工具当前的落点。只看精确键会让判据问错对象：`{'*': deny, 旧键: ask}`
+        // 在不物化时由 glob 裁决为 deny，而精确键缺省被当成预设 allow —— 于是 ask 被判定
+        // 「比落点严」而物化，新键插到 glob 之前后，一条 deny 反而放宽成了 ask。
+        //
+        // out 此刻只含用户原本写的键：第一个循环已按名单丢弃旧键（QUICK_MERGED_STALE_TOOLS
+        // 的两个键都在 REMOVED_STALE_TOOLS 里），物化值也另存 placedOf、不回写 out，
+        // 故这里读到的就是「不物化的落点」。
+        const own = quickFirstEntry(out, newKey)
+        const ownTarget = own === null
+          ? upTarget
+          : (own.action === 'inherit' ? upTarget : { action: knownAction(own.action), autoFallback: own.autoFallback })
+        // 比较基准：本循环已物化过就与它比（同层多旧键取更严），否则与「不物化的落点」比。
+        const placed = placedOf[newKey]
+        const target = placed ? placed.entry : ownTarget
+        const mergedReach = reachOf(merged)
+        if (mergedReach > reachOf(target)) continue
+        // 同档保留先到的，避免两个同档旧键互相覆盖 reason / autoFallback。
+        if (placed && reachOf(placed.entry) === mergedReach) continue
+        // 位置跟着**采纳的值**走，不取两者中更靠前的那个：同层两个旧键一严一宽时，
+        // 最终生效的是更严的那条，物化后的优先级也该是它原来那条的位置。
+        placedOf[newKey] = { entry: merged, at: qKeys.indexOf(oldKey) }
+      }
+      // 把物化值按旧键的原始位置插回去。**不能统一追加到末尾**：键序即优先级
+      // （quickFirstEntry / quickAction 都是首条命中即返回），追加会改掉旧键原来的优先级 ——
+      // 旧键在某个 glob 之前时，物化出来的精确 deny 会被那个 glob 抢先，quickAction 返回
+      // allow，而面板按精确键显示 deny，用户以为已经拦住、宿主实际静默放行。
+      //
+      // 物化键若在 out 里**本来就有**（用户显式写过新名），位置用用户写的那个、值用更严的
+      // 物化值：新键是用户自己的表态，它的优先级不该被一条已丢弃的旧键改掉。
+      const posOf = {}
+      for (let i = 0; i < qKeys.length; i++) {
+        if (Object.prototype.hasOwnProperty.call(out, qKeys[i])) posOf[qKeys[i]] = i
+      }
+      for (const k of Object.keys(placedOf)) {
+        if (posOf[k] === undefined) posOf[k] = placedOf[k].at
+      }
+      const result = {}
+      for (const k of Object.keys(posOf).sort((a, b) => posOf[a] - posOf[b])) {
+        result[k] = Object.prototype.hasOwnProperty.call(placedOf, k) ? placedOf[k].entry : out[k]
+      }
+      return result
     }
 
     function normalizeRule(r) {
@@ -2088,7 +2622,7 @@ export default {
       for (const key of Object.keys(rawProjects)) {
         const p = rawProjects[key] && typeof rawProjects[key] === 'object' ? rawProjects[key] : {}
         const pFb = actionAllowed(p.fallbackMode, ALL_MODES) ? p.fallbackMode : 'inherit'
-        const pb = { quickTools: normalizeQuick(p.quickTools, stats), custom: Array.isArray(p.custom) ? p.custom.map(normalizeRule).filter(Boolean) : [], sandboxMode: ['workspace-write', 'danger-full-access', 'inherit'].indexOf(p.sandboxMode) !== -1 ? p.sandboxMode : 'inherit', fallbackMode: pFb }
+        const pb = { quickTools: normalizeQuick(p.quickTools, stats, global.quickTools), custom: Array.isArray(p.custom) ? p.custom.map(normalizeRule).filter(Boolean) : [], sandboxMode: ['workspace-write', 'danger-full-access', 'inherit'].indexOf(p.sandboxMode) !== -1 ? p.sandboxMode : 'inherit', fallbackMode: pFb }
         // 项目层兜底的 auto 回落值：与全局层同口径（只在 fallbackMode 是 auto 时存）。
         // `inherit` 时 normalizeAutoFallback 返回 undefined → 不建键，符合「整体继承、
         // 项目层无 fallback 字段」的语义（§2.3）。
@@ -2917,11 +3451,11 @@ export default {
       //     折叠成绝对路径，base 对它本来就不起作用，显式写出来只是保持「目标按当前
       //     目录解析」这条口径在本函数里可见。
       //
-      // 为什么配置侧不能跟着 cwd 走：cwd 可被 `working_directory` 工具（默认 allow）
-      // 改写，而例外写入路径并不都做绝对化（setExceptionEntry 只 trim + 长度校验、
-      // normalizeException 不绝对化、手写 config.json 更是原样保留）。配置里存在
-      // **相对路径** allow 例外时，按 cwd 解析等于让被审查方（AI）自己决定这条例外
-      // 指向哪里：先 cd 到任意已存在目录、再用相对路径访问同名文件，就能在工作区外
+      // 为什么配置侧不能跟着 cwd 走：cwd 会被改写（0.2.2-rc.3 之前是 `working_directory`
+      // 工具，之后由 Host 操作移动），而例外写入路径并不都做绝对化（setExceptionEntry
+      // 只 trim + 长度校验、normalizeException 不绝对化、手写 config.json 更是原样保留）。
+      // 配置里存在**相对路径** allow 例外时，按 cwd 解析等于让被审查方（AI）自己决定
+      // 这条例外指向哪里：先切到任意已存在目录、再用相对路径访问同名文件，就能在工作区外
       // 命中 allow、跳过弹窗。基准必须是 AI 改不动的那一个。
       if (kind === 'path') return matchGlob(normAbsPath(r.path, root), normAbsPath(value, cwd || root))
       return matchCommand(r.match, value)
@@ -4051,7 +4585,14 @@ export default {
     // holder 由调用方按请求创建（不是 entry 属性），避免并发请求互相覆盖。
     async function readTargetCheckedMeta(enc, fp, projRoot, fsService, preText) {
       const rd = await readTargetChecked(fp, projRoot, fsService, preText, enc.want, enc.sessionId)
-      if (rd.ok && rd.encoding && rd.decided) enc.meta = { encoding: rd.encoding, decided: rd.decided }
+      if (rd.ok && rd.encoding && rd.decided) {
+        const meta = { encoding: rd.encoding, decided: rd.decided }
+        // 同时**随本次读盘的结果**带出去：`enc.meta` 是请求级单值，多文件场景下每次读盘
+        // 都覆盖它，只有最后一次留得下来。逐块下发的调用方（apply_patch 的每个文件块）
+        // 必须拿这一份，否则 A 文件的编码会被贴到 B 块上。
+        rd.encMeta = meta
+        enc.meta = meta
+      }
       return rd
     }
 
@@ -4176,7 +4717,99 @@ export default {
       return withEncMeta(r, enc.meta)
     }
 
+    // apply_patch 的多文件对比载荷。
+    //
+    // 返回 `{ ok:true, kind:'patch', files:[{ file, kind, added, removed, ops|lines|truncated, ... }] }`：
+    // 每个文件一块，客户端逐块渲染（与单文件载荷的字段同名，故 DiffBlock 不用改）。
+    //
+    // 单个文件失败**不整体失败**：一条 patch 里某个文件读不到（新建文件不存在、目标被删了）
+    // 是常态，让整块详情报错会把其余文件的 diff 也一起藏起来 —— 而审批人最需要的正是
+    // 「其余那些改了什么」。故失败项以 `{ file, kind, error }` 留在列表里，客户端显示错误文本。
+    //
+    // 超过 PATCH_DIFF_MAX_FILES 个文件时只预览前 N 个并标记 omitted：详情面板是给人读的，
+    // 一次上百个文件的 diff 既读不完也会把卡片撑到卡顿；判定侧仍然审了全部路径。
+    const PATCH_DIFF_MAX_FILES = 20
+    async function buildPatchDiffData(entry, fsService, args, enc) {
+      const ops = parsePatchOperations(args).ops
+      if (!ops) return { ok: false, error: bi('无法解析该 patch', 'Cannot parse the patch') }
+      const cwd = entry.projCwd || entry.projRoot
+      const files = []
+      // `consumed` 记的是**预览到第几个 op**（停下的位置），供下面算 omitted。
+      // 不能用「op 总数 - 块上限」：上限按块数卡（files.length < PATCH_DIFF_MAX_FILES），
+      // 而一个带 Move to 的 update 产出两块，于是块数会先撞上限、此时 op 数还没到上限，
+      // 相减得到的 omitted 被压成 0 —— 后半个 patch 没预览却不说，审批人以为改动就这些。
+      let consumed = 0
+      for (let i = 0; i < ops.length && files.length < PATCH_DIFF_MAX_FILES; i++) {
+        const op = ops[i]
+        // 每个 op 的块在本次迭代内全部 push（move 的两块也是），故迭代一开始就记下位置
+        consumed = i + 1
+        const fp = absTargetOf(op.path, cwd)
+        const dest = op.moveTo ? absTargetOf(op.moveTo, cwd) : ''
+        try {
+          if (op.kind === 'delete') {
+            // 删除：旧侧是磁盘内容，新侧为空。
+            const rd = await readTargetCheckedMeta(enc, fp, entry.projRoot, fsService)
+            if (!rd.ok) { files.push({ file: fp, kind: 'deleted', error: rd.error }); continue }
+            if (overMaxChars(rd.text, '')) { files.push({ file: fp, kind: 'deleted', error: bi('文件过大，无法生成对比', 'File too large to compare') }); continue }
+            // 编码来源**逐块**附加：`withEncMeta` 在单文件路径上挂的是顶层字段，而这里每个
+            // 块是独立的 DiffBlock 数据源，客户端的编码徽标读 `f.encoding/f.decided`。
+            // 不能改用 `enc.meta`（请求级单值、多文件时只剩最后一次读盘的那份）：把 A 文件
+            // 的编码贴到 B 块上，比不标更糟 —— 审批人会以为那段内容确实按 B 的编码解过。
+            files.push(withEncMeta(Object.assign({ kind: 'deleted' }, diffPayloadOrFallback(fp, rd.text, '', 'deleted')), rd.encMeta))
+            continue
+          }
+          if (op.kind === 'add') {
+            // 新增：旧侧为空，新侧是 patch 里的内容。文件已存在时工具会拒绝（E_FILE_EXISTS），
+            // 预览仍按「新增」展示 —— 那是这条 patch **打算**做的事，审批人要看的就是它。
+            const content = String(op.content || '')
+            if (overMaxChars('', content)) { files.push({ file: fp, kind: 'new', error: bi('文件过大，无法生成对比', 'File too large to compare') }); continue }
+            files.push(Object.assign({ kind: 'new' }, diffPayloadOrFallback(fp, '', content, 'new')))
+            continue
+          }
+          // update：读磁盘原文 → 应用 hunk → 生成 diff。
+          const rd = await readTargetCheckedMeta(enc, fp, entry.projRoot, fsService)
+          if (!rd.ok) { files.push({ file: fp, kind: 'modified', error: rd.error }); continue }
+          // 上游 applyHunks 要求 LF 归一化后的输入（schema 原文 NormalizeToLf）；
+          // 不归一的话 CRLF 文件的每个 hunk 都匹配不上，预览会报「无法应用」而工具照常成功。
+          const before = normEol(rd.text)
+          const after = patchApplyHunks(before, op.hunks)
+          if (after === null) {
+            // hunk 匹配失败：工具侧同样会拒绝这条 patch（applyHunks 返回 ok:false），
+            // 故这里不是「预览缺陷」而是「这条 patch 会失败」—— 如实说明比编一份 diff 更有用。
+            files.push({ file: fp, kind: 'modified', error: bi('hunk 与磁盘内容不匹配，该 patch 将失败（无改动可预览）', 'Hunks do not match the file on disk; the patch will fail (no change to preview)') })
+            continue
+          }
+          if (overMaxChars(before, after)) { files.push({ file: fp, kind: 'modified', error: bi('文件过大，无法生成对比', 'File too large to compare') }); continue }
+          // Move to：工具侧走 fs.moveFile —— 把 hunk 应用到源内容、写到目标，然后**删掉源**
+          // （dsh-tool-fs 的 commitPatch 在 result.sourceDeleted 时 changes 里源文件 after 为
+          // null，preflight 也 publish(target) 即 exists:false）。故源块必须画成「删除」，
+          // 画成「修改」会让审批人以为 a.txt 还在、只是内容变了，而它实际会消失。
+          // 目标块另起一块（它是**另一个文件**的落盘），内容是 hunk 应用后的源内容，并带
+          // movedFrom 说明来源 —— 两块合起来才能读出「搬走了」而不是「删了一个、加了一个」。
+          if (dest) {
+            // 两块展示的都是**源文件**解出的文本（目标块是 hunk 应用后的源内容），
+            // 故两块都带源文件这次的编码来源。
+            files.push(withEncMeta(Object.assign({ kind: 'deleted' }, diffPayloadOrFallback(fp, before, '', 'deleted')), rd.encMeta))
+            files.push(withEncMeta(Object.assign({ kind: 'new', movedFrom: fp }, diffPayloadOrFallback(dest, '', after, 'new')), rd.encMeta))
+          } else {
+            files.push(withEncMeta(Object.assign({ kind: 'modified' }, diffPayloadOrFallback(fp, before, after, 'modified')), rd.encMeta))
+          }
+        } catch (e) {
+          files.push({ file: fp || String(op.path), kind: op.kind === 'add' ? 'new' : (op.kind === 'delete' ? 'deleted' : 'modified'), error: readFail(e) })
+        }
+      }
+      // omitted 与上限**同单位**（文件块数，不是 op 数）：客户端文案是「另有 N 个文件未预览」，
+      // 而一个带 Move to 的 update 影响源与目标两个文件。按 op 数计会低报一半，
+      // 正是上面要消除的「预览比实际窄却不说」。
+      let omitted = 0
+      for (let i = consumed; i < ops.length; i++) omitted += ops[i].moveTo ? 2 : 1
+      return { ok: true, kind: 'patch', files, omitted }
+    }
+
     async function buildFileDiffDataRaw(entry, fsService, name, args, fp, enc) {
+      // apply_patch 一次改多个文件：逐个生成 diff 再合成一个多文件载荷（客户端逐块渲染）。
+      // 必须排在 isFileWrite 分支之前 —— 那个分支只认 fp，而 patch 没有单一 file_path。
+      if (name === PATCH_TOOL) return await buildPatchDiffData(entry, fsService, args, enc)
       // entry.toolCat 是审批发起时判定的工具归属（见 pendingApprovals 的构造），与本处探测同源；
       // 两者取或，避免 entry 缺该字段时漏判。此处没有发起调用的 exec，探测走全局 agentRef。
       if (entry.toolCat === 'undo' || isUndoNow(name, args, null)) return await buildUndoDiffData(entry, fsService, fp, enc)
@@ -4769,12 +5402,8 @@ export default {
       //
       // 只看全局**首条命中**项：下面全局分支也是首条命中即返回，两处必须是同一条判据，
       // 否则会出现「这里以为全局是 deny、实际返回的是另一条」的错配。
-      const gFirst = (function () {
-        for (const k of Object.keys(gMap)) {
-          if (modeOf(gMap[k]) !== 'inherit' && matchGlob(k, name)) return modeOf(gMap[k])
-        }
-        return null
-      })()
+      // 取法与 normalizeQuick 的跨层闸共用 quickFirstAction 单点（含 glob 匹配与 inherit 跳过）。
+      const gFirst = quickFirstAction(gMap, name)
       // 项目层首条命中即生效（顺序即优先级）。唯一例外：本条是**未知**动作、而全局命中项
       // 更严 —— 那时 break 出去落全局分支，**不继续往后找第二条项目键**：跳过未知值去找
       // 下一条合法 allow，等于把用户写的拒绝换成另一条更宽的配置。
@@ -5237,6 +5866,24 @@ export default {
           const target = fp || args.path || ''
           push(t('读取图片', 'Read image'), target ? baseName(target) : '', fp ? { path: fp } : undefined)
           if (fp) push(t('路径', 'Path'), fp, { path: fp })
+        } else if (name === PATCH_TOOL) {
+          // 一次 patch 的落盘目标：每个文件一行，带操作种类（新增/修改/删除）。
+          // 逐行而不是合成一行 —— 审批人要看清「这条 patch 到底动了哪些文件」，
+          // 而一行 N 个路径在窄卡片里会被省略号截掉大半。
+          //
+          // 路径取 `d.paths`（判定算出的绝对路径）而不是重新解析 args：判定与展示
+          // 必须是**同一份解析结果**，两边各解析一次时，一条能被工具执行、却被本处
+          // 读成另一组路径的 patch 会让弹窗列出的文件与实际改动的文件不一致。
+          const list = (d && Array.isArray(d.paths)) ? d.paths : []
+          if (list.length) {
+            for (const it of list) {
+              const label = it.kind === 'add' ? t('新增', 'Add') : (it.kind === 'delete' ? t('删除', 'Delete') : t('修改', 'Edit'))
+              push(label, it.path, { path: it.path })
+            }
+          } else {
+            // 解析不出目标：不列路径，只留一行说明 —— 空列表会被读成「没有文件要改」。
+            push(t('目标', 'Targets'), t('无法解析该 patch 的目标文件', 'Cannot parse the patch targets'))
+          }
         } else if (isFileWrite(name, args)) {
           const isSre = name === 'str_replace_editor'
           const sreCmd = isSre ? sreCommand(args) : ''
@@ -5440,6 +6087,36 @@ export default {
       const cat = src === d ? gate : catKey
       const p = OUTSIDE_PREFIX[cat] || OUTSIDE_PREFIX[OUTSIDE_WRITE_CAT]
       return { action: 'allow', src, cat, pz: p[0], pe: p[1] }
+    }
+
+    // apply_patch 的**单目标**判定：区外先过区外写闸，否则落 edit 分类。
+    // 提取到 decide() 外面而不是写成内联闭包：decide() 有一条结构性守卫 ——
+    // 所有对象出口必须经 `out()` 收口（否则那一支不参与 doomloop 合并），
+    // 而闭包里的 `return {…}` 会被那条守卫读成「一个漏包的出口」。
+    //
+    // fp 为 null = 目标集读不出来。`unknownOutside` 表示「工具侧可能照常执行，但我们没有
+    // 读完它的目标」。那种情况下区外写闸必须参与：它可能含区外目标。目标未知时两道闸都
+    // 只取**模式默认值**（例外是路径级的，没有路径就无从命中），这正是「可能有区外目标」
+    // 该有的保守取法。
+    //
+    // ⚠️ 判据**不是**「工具侧会不会拒绝这条 patch」。本插件的解析器与上游 parse.ts 是两份
+    // 独立实现，任何「我们读不懂 = 它也不接受」的推断都会在下一个文法差异上变成 fail-open
+    // （实测已有两处：heredoc 包装、update 正文里带前导空格的 END）。故 fp 为 null 时
+    // 调用方恒传 true —— 只有「目标集确实完整」才允许跳过区外写闸。
+    //
+    // 返回值带 `fp`：`cat`/`action` 是**这个目标**作出的结论，调用方拼弹窗与候选时必须
+    // 用同一个目标的路径（写成 paths[0] 会让两者不同源，见 decide() 的 PATCH_TOOL 分支）。
+    function editTargetDecision(fp, root, cwd, unknownOutside) {
+      // `outside` 只回答「这个路径确实在区外」：目标未知时它必须为 false，否则文案会写
+      // 「访问工作区外 …」而实际连路径都没解析出来。但 `cat` 仍要跟随真正作出结论的那道闸
+      // —— 两者回答的是不同的问题，不能互相推导。
+      const outside = !!fp && isOutside(fp, root, cwd)
+      if (outside || (!fp && unknownOutside === true)) {
+        const m = outsideMatrix('edit', fp, root, cwd)
+        return { action: m.action, autoFallback: m.autoFallback, cat: m.cat, src: m.src || { ruleId: null, reason: undefined, note: null }, pz: m.pz, pe: m.pe, outside, fp: fp || null }
+      }
+      const d = resolveCategory('edit', fp, 'path', root, cwd)
+      return { action: d.action, autoFallback: d.autoFallback, cat: 'edit', src: d, pz: '', pe: '', outside: false, fp }
     }
 
     function decide(exec) {
@@ -5743,6 +6420,86 @@ export default {
         const exZh = exReason(d)
         const exEn = exReasonEn(d)
         return out({ action: d.action, autoFallback: d.autoFallback, reason: bi('读取图片权限' + (fp ? '：' + fp : '') + exZh, 'Read image permission' + (fp ? ': ' + fp : '') + exEn), userReason: d.reason, note: exNote(d), ruleId: d.ruleId, cat: 'image', value: fp, kind: 'path' })
+      }
+      // ── apply_patch：一次调用改多个文件，按「逐个判定 → 取更严者」合成一条结论 ──────
+      //
+      // 必须排在 `isFileWrite` 之前：那个分支只取 `pathArg(args)`，而 patch 的参数里
+      // 没有单一 file_path（只有一整段 `input`），取到 null 就等于「没有目标要审」。
+      //
+      // 每个目标各走一遍完整判定链（区外写闸 → edit 分类 → 路径例外），再按
+      // deny > ask > auto > allow 取最严；auto 同档时回落值取更严的那个。这套序与
+      // `outsideMatrix` 完全一致 —— 多路径只是把「并列判定的个数」从两道闸扩到 N 个
+      // 目标，用另一套序会让「同一份配置、区外与多文件给出不同答案」。
+      //
+      // 只弹一次窗：判定链回答的是「这次调用放不放行」，不是「这个文件放不放行」。
+      // 逐路径弹窗会让一次十文件的 patch 连弹十次，用户点到第九个已不知道在批什么；
+      // 而「拒绝」只作用于其中一个文件的语义也没有对应的按钮可表达。
+      if (name === PATCH_TOOL) {
+        const parsed = patchTargetsOf(args, cwd)
+        const targets = parsed.targets
+        // 目标集不完整时（读不懂 / 超限 / 解析成功但可能漏目标），**一律**把区外写闸并进
+        // 判定：本插件的解析器是上游 parse.ts 的独立复刻，两者必然有文法差异，而差异是
+        // 双向的 —— 上游接受、我们读不懂时（实测：heredoc 包装、update 正文里带前导空格的
+        // `*** End Patch`），把「读不懂」当成「工具会拒绝」就是让一条会真实写入的 patch
+        // 绕过区外写闸。判据只能是「目标集完不完整」，不能是「我们读不读得懂」。
+        //
+        // 代价（有意接受）：文法确实不符、工具侧真的会拒绝的 patch 也会多弹一次窗。那本来
+        // 就是「AI 发了一条畸形 patch」该被看见的事，方向安全。
+        const judged = targets !== null
+          ? targets.map((t) => editTargetDecision(t.path, root, cwd))
+          : [editTargetDecision(null, root, cwd, parsed.complete !== true)]
+        const rankOf = (x) => (x.action === 'deny' ? 3 : (x.action === 'ask' ? 2 : (x.action === 'auto' ? 1 : 0)))
+        let worst = judged[0]
+        for (const x of judged) {
+          const d = rankOf(x) - rankOf(worst)
+          // 同档时**区外优先**：两个目标同为 ask 时若留下区内那个，`cat` 就成了 edit ——
+          // 而 edit 分类被用户设成 allow 时，区外那个目标会跟着静默放行（区外写闸整条跳过）。
+          // 这不是「理由选谁」的偏好问题：`cat` 决定候选与例外写到哪道闸，也决定审计里
+          // 记的是哪一类判定，必须指向**真正作出结论的那一道**。
+          if (d > 0 || (d === 0 && x.outside && !worst.outside)) worst = x
+        }
+        if (worst.action === 'auto') {
+          // 初值**不能**是 'ask'：`AF_STRICTNESS` 里 ask 比 allow 严，拿它当下界时
+          // 「全部 auto 目标都回落 allow」永远升不上来（0 > 1 为假），用户配的 allow 会被
+          // 改写成 ask —— 同一份配置下 write/edit 走 resolveCategory 仍是 auto/allow，
+          // 于是「编辑=auto + 回落放行」在 patch 与普通写之间给出两个答案，且无人值守
+          // 流程会停在那个永不超时的弹窗上（ask 回落按设计不建定时器）。
+          // 故首个 auto 目标直接采纳，全部缺失/非法时最后回落 'ask'（与 outsideMatrix 同口径）。
+          let af = null
+          for (const x of judged) {
+            if (x.action !== 'auto') continue
+            const v = (x.autoFallback === 'allow' || x.autoFallback === 'deny') ? x.autoFallback : 'ask'
+            if (af === null || AF_STRICTNESS[v] > AF_STRICTNESS[af]) af = v
+          }
+          worst = Object.assign({}, worst, { autoFallback: af || 'ask' })
+        }
+        const paths = targets === null ? [] : targets.map((t) => ({ kind: t.kind, path: t.path }))
+        const exZh = exReason(worst.src)
+        const exEn = exReasonEn(worst.src)
+        // 文案只列前 3 个 + 总数：reason 会进决策记录并随 perm_status 下发给 AI，
+        // 64 个路径的全文会把一条记录撑到几十 KB；「到底是哪几个」由参数区逐行给出。
+        const headZh = paths.length ? paths.slice(0, 3).map((x) => x.path).join('、') : ''
+        const headEn = paths.length ? paths.slice(0, 3).map((x) => x.path).join(', ') : ''
+        const moreZh = paths.length > 3 ? ' 等 ' + paths.length + ' 个文件' : (paths.length > 1 ? '（共 ' + paths.length + ' 个文件）' : '')
+        const moreEn = paths.length > 3 ? ' and ' + (paths.length - 3) + ' more' : (paths.length > 1 ? ' (' + paths.length + ' files)' : '')
+        const whyZh = paths.length ? '' : '（无法确定该 patch 的目标文件）'
+        const whyEn = paths.length ? '' : ' (cannot determine the patch targets)'
+        // 目标未知时 `worst.pz` 已经指明了「结论由哪道闸作出」（区外闸会带前缀），
+        // 再叠一句「编辑权限：」就是同一件事说两遍，且中间没有任何路径。
+        const verbZh = worst.outside ? '访问工作区外 ' : (paths.length ? '编辑权限：' : '')
+        const verbEn = worst.outside ? 'access outside workspace ' : (paths.length ? 'Edit permission: ' : '')
+        const tailZh = worst.action === 'auto' ? '（交给模型判断）' : ''
+        const tailEn = worst.action === 'auto' ? ' (decided by model)' : ''
+        // 目标未知时动词也省掉：`worst.pz` 已指明是哪道闸，中间又没有路径可列，
+        // 「拒绝编辑 （无法确定…）」会读成一句半截话。
+        const reason = worst.action === 'deny'
+          ? bi(worst.pz + '拒绝' + (worst.outside ? '写入工作区外 ' : (paths.length ? '编辑 ' : '')) + headZh + moreZh + whyZh + exZh, worst.pe + (worst.outside ? 'write to outside workspace denied ' : (paths.length ? 'edit denied ' : 'denied ')) + headEn + moreEn + whyEn + exEn)
+          : bi(worst.pz + verbZh + headZh + moreZh + whyZh + exZh + (worst.action === 'ask' && !exZh ? '（写入需确认）' : '') + tailZh, worst.pe + verbEn + headEn + moreEn + whyEn + exEn + (worst.action === 'ask' && !exEn ? ' (write requires confirmation)' : '') + tailEn)
+        // `value` 必须与 `worst` 同源（取它判定的那个目标），不能取 `paths[0]`：
+        // `worst.cat` 是「作出结论的那道闸」，候选与「记住此决定」都按 cat + value 一起
+        // 落例外。两者不同源时（paths[0] 区内、结论来自区外闸）会往区外闸写一条指向区内
+        // 路径的例外 —— 它永不命中，而 alreadyInProject 判重又会让候选下次不再出现。
+        return out({ action: worst.action, autoFallback: worst.autoFallback, reason, userReason: worst.src.reason, note: exNote(worst.src), ruleId: worst.src.ruleId, cat: worst.cat, value: worst.fp || null, kind: 'path', paths })
       }
       if (isFileWrite(name, args)) {
         const fp = absTargetOf(pathArg(args), cwd)
@@ -6153,7 +6910,17 @@ export default {
       try {
         const session = exec && exec.agent && exec.agent.session
         // 每次调用取一次导出：宿主没有该名字时（命名空间导入下为 undefined）跳过落盘。
-        const appendRecord = dshSession.appendPluginRecord
+        //
+        // 新来源优先：0.2.3-alpha.3 起它只在 dsh-session-store 里；旧宿主（<=0.2.2）没有
+        // 那个包，loadSessionStore() 返回 null，回落 dsh-session 那份。
+        // 反过来写（旧优先）在两类宿主上都能「跑通」，但新版上会永远走 undefined 分支 ——
+        // 落盘静默停写且无任何日志，正是这次要修的形态。
+        //
+        // 动态 import 是异步的，故 apply() 里已经预热过一次（见那里的 loadSessionStore 调用）：
+        // 等到第一条 auto 决策到达时通常已解析完成。仍未完成时这一条记录丢失 ——
+        // 有意的取舍：宁可丢一条审计，也不让审批在模块解析上阻塞或抛错。
+        const store = loadSessionStore()
+        const appendRecord = (store && store.appendPluginRecord) || dshSession.appendPluginRecord
         if (!session || typeof appendRecord !== 'function') return
         const clip = (v) => (typeof v === 'string' && v ? v.slice(0, PLUGIN_RECORD_TEXT_MAX) : undefined)
         // 字段只放**能事后回答「谁拍的板、凭什么」**的东西。
@@ -9180,6 +9947,24 @@ function run(argv) {
         }
         const id = 'p' + Math.random().toString(36).slice(2, 10)
         const argsJson = safeJson(exec.arguments)
+        // apply_patch 的落盘目标：在**弹窗数据的唯一构造点**补进判定结果，而不是只读
+        // `d.paths`。`d.paths` 只有 decide() 的 patch 分支会产出，而弹窗还会从另外几条
+        // 出口到达这里（自定义规则命中、doomloop 接管、auto 评审段的五个出口），那些判定
+        // 结果没有 paths —— 只读它会让一条**完全合法**的多文件 patch 被显示成「无法解析
+        // 该 patch 的目标文件」，详情面板也不再展开、不预取 diff。
+        //
+        // 解析口径与判定侧同源（同一个 patchTargetsOf → parsePatchOperations + cwdOf 快照），
+        // 故「参数区列出的文件」与「判定审过的文件」不会分叉。解析失败时保持原样（paths 为空
+        // 数组或缺失），消费侧据此区分「多目标工具但解析失败」与「单文件工具」。
+        //
+        // 重新赋值入参而不是另起一个变量：entry 的十几个字段、humanArgsPreview 与 hasDiff
+        // 都从 d 取值，逐个换成本地副本只会制造「哪个字段读的是哪一份」的第二处口径。
+        if (exec.name === PATCH_TOOL && !(Array.isArray(d.paths) && d.paths.length)) {
+          try {
+            const targets = patchTargetsOf(exec.arguments, cwdOf(exec)).targets
+            if (targets) d = Object.assign({}, d, { paths: targets.map((t) => ({ kind: String(t.kind || ''), path: String(t.path || '') })) })
+          } catch (e) {}
+        }
         // 意图：六级取值链的唯一出口（见 intentFor）。intent 与 intentLabel 成对产出 ——
         // 标签必须与**实际命中那一级**同源，否则会「内容取自 ③、牌子写 ⑤」。
         //
@@ -9235,6 +10020,11 @@ function run(argv) {
           //
           // 不进 /permgate/pending 的下发白名单（见那里的投影）：它只服务宿主内部的候选生成。
           segments: Array.isArray(d.segments) ? d.segments : [],
+          // 多目标（apply_patch）：`{ kind, path }` 列表，kind 为 add/update/delete。
+          // 参数区逐行列出、详情面板逐文件生成 diff。单文件工具留空数组 —— 消费侧
+          // 据此区分「多目标工具但解析失败」（数组为空 + tool 是 apply_patch）与
+          // 「单文件工具」（数组为空 + tool 不是 apply_patch）。
+          paths: Array.isArray(d.paths) ? d.paths.map((t) => ({ kind: String(t.kind || ''), path: String(t.path || '') })) : [],
           intent: intentInfo.text,
           // 意图标签：与 intent 同级、成对下发。客户端只负责显示，**不做任何推导** ——
           // 「这一级是谁说的」是判定侧的语义，客户端拿不到取值来源，推导必错。
@@ -9312,7 +10102,12 @@ function run(argv) {
           sessionTitle: sessionTitleOf(exec),
           // 编辑/写入，或带文件路径的读取 → 弹窗「详情」默认展开并自动取数据
           // （写类=diff，读类=窗口化内容；图片是整图 data URL，受 IMAGE_MAX_BYTES/像素上限约束）
-          hasDiff: isPreviewableFileToolNow(exec.name, exec.arguments, exec) && !!pathArg(exec.arguments),
+          //
+          // apply_patch 没有单一 file_path（`pathArg` 对它恒为 null），故单列一条：
+          // 只要解析出了目标就展开详情 —— 一次改多文件的调用比单文件更需要看 diff。
+          hasDiff: (exec.name === PATCH_TOOL
+            ? (Array.isArray(d.paths) && d.paths.length > 0)
+            : isPreviewableFileToolNow(exec.name, exec.arguments, exec) && !!pathArg(exec.arguments)),
           toolCat: pathToolCat(exec.name, exec.arguments, exec),
           // str_replace_editor 的内核在审批发起时定下（insert 的 insert_line 语义随内核相反），
           // 详情预览按发起时的实际内核解释，避免中途判别漂移
@@ -10419,7 +11214,7 @@ function run(argv) {
           //   · 命令分支按 **cwd**：命令执行时相对路径就相对当前目录（见 cwdOf），标注的
           //     目标必须是它真正会碰到的那个 —— 与 commandDecision 那份 opts 同源。
           //   · 路径分支按 **root**：`r.path` 是**配置侧**值，而 matchException 已把配置侧
-          //     基准钉为 root（理由见该函数：cwd 可被 working_directory 工具改写，配置里
+          //     基准钉为 root（理由见该函数：cwd 会被 Host 操作改写，配置里
           //     存在相对路径 allow 例外时按 cwd 解析等于让被审查方自己决定这条例外指向
           //     哪里）。同一个 r.path 在「实际生效目标」与「面板标注目标」两处必须解析成
           //     同一个东西 —— 否则区外例外会被漏标（漏标方向有安全意义）。
@@ -10933,7 +11728,11 @@ function run(argv) {
             // modelReason 是模型原话（escalate 时那句「拿不准，因为 X」的唯一来源）。
             // 白名单式投影漏字段不会报错，只会让客户端静默退化，故新增 entry 字段时必须同步此处。
             // 下发时长而不是另一个时间戳，浏览器无需与宿主同步时钟。
-            out.push({ id: e.id, tool: e.tool, reason, ts: e.ts, pendingAgeMs: observedAt - e.pendingSince, args: argsPreview, intent, intentLabel: e.intentLabel ? L(e.intentLabel, lang) : null, candidates: e.candidates || [], argLines: e.argLines || [], hasDiff: e.hasDiff === true, projRoot: e.projRoot || null, sessionId: e.sessionId || null, sessionTitle: e.sessionTitle || null, cat: e.cat || null, deadline: e.deadline || null, onTimeout: e.onTimeout || null, note: e.note ? L(e.note, lang) : null, modelReason: e.modelReason || null, blast: e.blast || null })
+            //
+            // `paths` 是 apply_patch 的多目标列表（每个元素 {kind, path}）：参数区逐行列出，
+            // 详情面板据此逐文件生成 diff。缺失时客户端回落到单文件路径（`argLines` 的 path）。
+            // 放在 blast 之前：下面那条白名单断言以 `blast: e.blast || null })` 收尾锚定。
+            out.push({ id: e.id, tool: e.tool, reason, ts: e.ts, pendingAgeMs: observedAt - e.pendingSince, args: argsPreview, intent, intentLabel: e.intentLabel ? L(e.intentLabel, lang) : null, candidates: e.candidates || [], argLines: e.argLines || [], hasDiff: e.hasDiff === true, projRoot: e.projRoot || null, sessionId: e.sessionId || null, sessionTitle: e.sessionTitle || null, cat: e.cat || null, deadline: e.deadline || null, onTimeout: e.onTimeout || null, note: e.note ? L(e.note, lang) : null, modelReason: e.modelReason || null, paths: Array.isArray(e.paths) ? e.paths : [], blast: e.blast || null })
           }
           // 旧客户端仍读数组；采用宿主采样顺序的客户端显式请求版本化快照。
           const data = search?.get('snapshot') === '1' ? { epoch: pendingSnapshotEpoch, revision, pending: out } : out
@@ -10948,6 +11747,20 @@ function run(argv) {
             const r = await buildFileDiffData(entry, fs)
             if (!r) return json(res, { ok: false, error: lang === 'en' ? 'Cannot build comparison' : '无法生成对比' })
             if (!r.ok) return json(res, { ok: false, error: L(r.error, lang) })
+            // 载荷里**嵌套**的 error 同样是 bi() 对象（patch 的每个文件一块，由 readFail /
+            // bi 产出）。上面那条顶层投影盖不到它们，而客户端把它当 React child 直接渲染
+            // —— 对象 child 会让 React 抛错，异常冒泡到弹窗的错误边界，整个 ApprovalOverlay
+            // 变成「界面出错」，所有待审批条目一起不可见、不可点（带 timeoutFallback 的条目
+            // 还会在用户无法干预的情况下按倒计时自动放行）。
+            //
+            // 投影放在本路由而不是各载荷构造点：语言参数只在这一层有，逐处各写一遍就是
+            // 同一份投影散成 N 份，日后新增一种嵌套错误必漏。判据是「有没有 files 数组」，
+            // 不判 kind —— 这是「载荷里的嵌套 error 一律投影」这条规则本身，不是某个 kind 的特例。
+            if (Array.isArray(r.files)) {
+              r.files = r.files.map((f) => (f && f.error !== undefined && f.error !== null && typeof f.error === 'object'
+                ? Object.assign({}, f, { error: L(f.error, lang) })
+                : f))
+            }
             return json(res, r)
           } catch (e) {
             // 记录真实错误，避免生产故障只以泛化文案呈现而不可见

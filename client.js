@@ -1768,9 +1768,13 @@ window.__ModuleLoader__.load({
 				'app.detail': '详情',
 				'app.diffNew': '新增',
 				'app.diffMod': '修改',
+				'app.diffDel': '删除',
 				'app.diffMore': '其余 {n} 行',
 				'app.diffLoading': '加载中…',
 				'app.diffErr': '无法生成对比',
+				'app.patchEmpty': '这条 patch 没有可预览的文件',
+				'app.patchOmitted': '另有 {n} 个文件未预览',
+				'app.patchMovedFrom': '由 {p} 移动而来',
 				'app.imageTag': '图片',
 				'app.imageTooLarge': '图片过大，未生成缩略图',
 				'app.imageSizeUnknown': '无法确认图片尺寸，未生成缩略图',
@@ -2299,16 +2303,14 @@ window.__ModuleLoader__.load({
 				'quick.team_task_update': '认领、编辑、完成或删除共享任务（不唤醒空闲的子代理）',
 				'quick.present': '声明交付文件',
 				'quick.exit_plan_mode': '退出计划模式',
-				'quick.cordis_inspect_list': '检视能力清单',
-				'quick.cordis_inspect_query': '执行只读检视',
+				// cordis_inspect 是 0.3.0 起 inspect_list / inspect_query 的合并名：
+				// 一个工具同时承担「列能力」与「执行只读检视」两件事。
+				'quick.cordis_inspect': '检视能力清单与执行只读检视',
 				'quick.perm_status': '查看权限状态',
 				'quick.plugin_manager': '管理插件与插件包',
 				// plugin_market 只列市场里有什么、版本号多少，真正的安装走 plugin_manager。
 				'quick.plugin_market': '浏览插件市场（只读；安装仍走「管理插件与插件包」）',
 				// 工具自身没有文件/命令语义，说明文字要让用户看懂「放行/拒绝它意味着什么」。
-				// working_directory 的关键不是读写（它不写盘），而是**换基准**：改完 cwd，
-				// 后续相对路径全部落到新目录下，故文案点出「后续相对路径」而不是只说「切换目录」。
-				'quick.working_directory': '读取或切换工作目录（改变后续相对路径的基准）',
 				// schedule_* 四条的共同前提：到期是**无人值守自动触发**（会话内提醒到点把一条 prompt
 				// 投回本会话、让模型接着跑一轮）。只说「创建提醒」会让人以为是桌面闹钟，
 				// 看不出「AI 会在没有你操作的时候自己动起来」这层含义，故 create/update 两条明写。
@@ -2389,9 +2391,13 @@ window.__ModuleLoader__.load({
 				'app.detail': 'Details',
 				'app.diffNew': 'New file',
 				'app.diffMod': 'Modified',
+				'app.diffDel': 'Deleted',
 				'app.diffMore': '{n} more lines',
 				'app.diffLoading': 'Loading…',
 				'app.diffErr': 'Cannot build comparison',
+				'app.patchEmpty': 'This patch has no previewable files',
+				'app.patchOmitted': '{n} more files not previewed',
+				'app.patchMovedFrom': 'Moved from {p}',
 				'app.imageTag': 'Image',
 				'app.imageTooLarge': 'Image too large; thumbnail not generated',
 				'app.imageSizeUnknown': 'Image size could not be determined; thumbnail not generated',
@@ -2759,15 +2765,10 @@ window.__ModuleLoader__.load({
 				'quick.team_task_update': 'claim, edit, complete, or delete a shared task (wakes no idle subagent)',
 				'quick.present': 'present deliverable files',
 				'quick.exit_plan_mode': 'exit plan mode',
-				'quick.cordis_inspect_list': 'list inspect capabilities',
-				'quick.cordis_inspect_query': 'run a read-only inspect query',
+				'quick.cordis_inspect': 'list inspect capabilities and run a read-only inspect query',
 				'quick.perm_status': 'view permission status',
 				'quick.plugin_manager': 'manage plugins and bundles',
 				'quick.plugin_market': 'browse the plugin market (read-only; installing still goes through plugin_manager)',
-				// See the Chinese entries for the reasoning. The point of working_directory is not
-				// reading or writing (it touches no files) but the baseline: after a cd, every
-				// later relative path resolves against the new directory.
-				'quick.working_directory': 'read or change the working directory (moves the base for later relative paths)',
 				// schedule_* share one premise: a due reminder fires unattended — it feeds a prompt
 				// back into this session and the model runs another turn without anyone present.
 				// "create a reminder" alone reads like a desktop alarm clock, so create/update say it.
@@ -4187,8 +4188,11 @@ window.__ModuleLoader__.load({
 					navigator.clipboard.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1000) }).catch(() => {});
 				}
 			};
-			const kindLabel = data.kind === 'new' ? T('app.diffNew') : T('app.diffMod');
-			const badge = data.kind === 'new' ? '+' : 'M';
+			// 三种 kind 各有自己的头部状态：deleted 若回落到 'M 修改'，审批人会把「这个文件
+			// 会被删掉」读成「这个文件被改了」—— 而 detailBody 的读失败分支已经用 '-' 标删除，
+			// 两处口径必须一致（同一个删除操作，读得到与读不到不该显示成两种动作）。
+			const kindLabel = data.kind === 'new' ? T('app.diffNew') : (data.kind === 'deleted' ? T('app.diffDel') : T('app.diffMod'));
+			const badge = data.kind === 'new' ? '+' : (data.kind === 'deleted' ? '-' : 'M');
 			const copyBtn = React.createElement('button', { className: 'pg2-copy', onClick: onCopy }, copied ? T('app.diffCopied') : T('app.diffCopy'));
 			// 「展开」按钮：仅弹窗内联上下文显示（onOpenFile 存在时），点击打开右侧栏面板
 			const expandBtn = (typeof onOpenFile === 'function')
@@ -4350,6 +4354,31 @@ window.__ModuleLoader__.load({
 			const fb = T('app.diffErr');
 			const boundaryProps = o.resetKey !== undefined ? { resetKey: o.resetKey, fallback: fb } : { fallback: fb };
 			// onOpenFile → permgate 的对比抽屉（「展开」用）；onOpenSidebar → DSH 右侧栏的 file tab（点路径/文件名用）
+			//
+			// 多文件载荷（apply_patch）：逐文件渲染一块。单块失败只在该块里显示错误，
+			// 不让整份详情报错 —— 一条 patch 里某个文件读不到是常态（新建文件本来就不存在），
+			// 而审批人最需要的正是「其余那些改了什么」。
+			if (data.kind === 'patch') {
+				const list = Array.isArray(data.files) ? data.files : [];
+				if (!list.length) return React.createElement('div', { className: 'pg2-err' }, T('app.patchEmpty'));
+				return React.createElement('div', null,
+					list.map((f, i) => React.createElement('div', { key: 'pf' + i, style: i ? { marginTop: 8 } : undefined },
+						f.error
+							? React.createElement('div', { className: 'pg2-block' },
+								React.createElement('div', { className: 'pg2-header' },
+									React.createElement('span', { className: 'pg2-status', title: f.kind }, f.kind === 'new' ? '+' : (f.kind === 'deleted' ? '-' : 'M')),
+									React.createElement('span', { className: 'pg2-path', title: f.file, onClick: () => o.onOpenSidebar && o.onOpenSidebar(f.file) }, f.file),
+								),
+								React.createElement('div', { className: 'pg2-err' }, f.error),
+							)
+							: React.createElement(PGErrorBoundary, Object.assign({ resetKey: payloadKey(f) }, boundaryProps),
+								React.createElement(DiffBlockMemo, { data: f, onOpenFile: o.onOpenFile || null, onOpenSidebar: o.onOpenSidebar || null, onCollapse: o.onCollapse, changesOnly: o.changesOnly })),
+						// Move to 的目标块：标出「来自哪个文件」，否则同一个内容出现两块，看不出是移动
+						f.movedFrom ? React.createElement('div', { className: 'pg2-foot' }, T('app.patchMovedFrom').replace('{p}', f.movedFrom)) : null,
+					)),
+					data.omitted > 0 ? React.createElement('div', { className: 'pg2-foot' }, T('app.patchOmitted').replace('{n}', String(data.omitted))) : null,
+				);
+			}
 			if (data.kind === 'image') return React.createElement(PGErrorBoundary, boundaryProps, React.createElement(ImageBlock, { data, onOpenSidebar: o.onOpenSidebar || null }));
 			if (data.kind === 'read') return React.createElement(PGErrorBoundary, boundaryProps, React.createElement(ReadBlockMemo, { data, onOpenFile: o.onOpenFile || null, onOpenSidebar: o.onOpenSidebar || null, onCollapse: o.onCollapse }));
 			return React.createElement(PGErrorBoundary, boundaryProps, React.createElement(DiffBlockMemo, { data, onOpenFile: o.onOpenFile || null, onOpenSidebar: o.onOpenSidebar || null, onCollapse: o.onCollapse, changesOnly: o.changesOnly }));

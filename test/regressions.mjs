@@ -293,7 +293,11 @@ ok('无裸 args.command 解析（仅 sreCommand 内）', (src.match(/String\(\(?
 ok('isFileWrite 走 sreCommand', src.includes('return !!SRE_WRITE_CMDS[sreCommand(args)]'))
 ok('isFileRead 走 sreCommand', src.includes("return sreCommand(args) === 'view'"))
 ok('isPreviewableFileTool 定义并组合四类（含图片）', src.includes('function isPreviewableFileTool(name, args, undoWrites) {') && src.includes('return !!(isFileWrite(name, args) || isFileRead(name, args) || isFileImage(name) || isUndo(name, args, undoWrites))'))
-ok('hasDiff 使用 isPreviewableFileTool（经内核探测包装）', src.includes('hasDiff: isPreviewableFileToolNow(exec.name, exec.arguments, exec)'))
+// apply_patch 没有单一 file_path（pathArg 对它恒 null），它的 hasDiff 由「解析出几个目标」决定；
+// 其余文件工具仍走同一个内核探测包装。
+ok('hasDiff 使用 isPreviewableFileTool（经内核探测包装）',
+  src.includes('isPreviewableFileToolNow(exec.name, exec.arguments, exec) && !!pathArg(exec.arguments)')
+  && /exec\.name === PATCH_TOOL[\s\S]{0,120}?Array\.isArray\(d\.paths\) && d\.paths\.length > 0/.test(src))
 ok('系统打开入口已移除（改走 DSH 右侧栏的 file tab）', !src.includes("pathname === '/permgate/open-file'") && !src.includes('const OPEN_TEXT_EXTS') && cli.includes("'permgate:open-file'") === false && cli.includes('openInSidebar(file,'))
 // 防回退：root 作用域槽（shell.overlay / settings.section）拿不到平台注入的 props.sessionId，
 // 会话 id 必须经 pgCurrentSessionId 自取，且该函数要同时覆盖两版平台的权威口径：
@@ -1280,7 +1284,8 @@ ok('isFileImage 只认 read_image', mod.isFileImage('read_image') === true && mo
 ok('工作区外读图走合并矩阵单点（不被区外闸短路）', /if \(isFileImage\(name\)\)[\s\S]{0,400}?outsideMatrix\('image', fp, root, cwd\)/.test(src) && !/if \(isFileImage\(name\)\)[\s\S]{0,400}?return \{ action: d\.action, reason: bi\('工作区外写入权限/.test(src))
 // 防回退：read 也必须走合并矩阵（deny 例外与 read=ask 在跨工作区时必须生效）
 ok('工作区外读文件走合并矩阵单点（不被 directory 短路）', /if \(isFileRead\(name, args\)\)[\s\S]{0,400}?outsideMatrix\('read', fp, root, cwd\)/.test(src))
-ok('read/image/edit/undo 共用工作区外合并矩阵单点', (src.match(/outsideMatrix\('/g) || []).length === 4)
+// 防回退：read / image / edit / undo 与 apply_patch 的逐目标判定都必须走合并矩阵单点。
+ok('read/image/edit/undo/apply_patch 共用工作区外合并矩阵单点', (src.match(/outsideMatrix\('/g) || []).length === 5)
 // ★★ 区外合并矩阵必须认识 `auto`，且**排在 allow 之前**
 //
 // outsideMatrix 的合并是「任一道闸 deny → deny；任一道 ask → ask；否则 allow」。
@@ -7775,6 +7780,9 @@ group('3b. 命令判定：段级例外的单一来源与顺序（计划 §6.3）
         'const cwdOf = () => \'C:/ws\'\nconst absTargetOf = (p) => p\n' +
         'const isUndoNow = () => false\nconst isFileRead = () => false\nconst isFileImage = () => false\n' +
         'const isFileWrite = () => false\nconst isFileInsert = () => false\nconst sreCommand = () => \'\'\n' +
+        // apply_patch 分支用 PATCH_TOOL 判等 + parsePatchOperations 取操作种类；
+        // 本组只喂非 patch 工具，给一个占位常量即可（缺了它 humanArgsPreview 一进去就抛）。
+        "const PATCH_TOOL = 'apply_patch'\nconst parsePatchOperations = () => null\n" +
         "const codeLabel = () => ''\nconst tierLabel = () => ''\n" +
         need.map(g).join('') + '\nreturn humanArgsPreview;')()
     } catch (e) { return null }
@@ -9688,14 +9696,15 @@ group('21. 工作区根按会话派生（不再有跨会话共享的可变单例
       }
     }
     const bad = calls.filter((c) => c.arg !== 'root' && c.arg !== 'rootOf(exec)')
-    // 8 处：decide() 的 read/image/edit/undo 各 1（工作区外判定），commandDecision 的
+    // 9 处：decide() 的 read/image/edit/undo 各 1（工作区外判定），apply_patch 的
+    // 逐目标 judge() 1（多目标同样要判区外），commandDecision 的
     // 重定向目标判定 1（D-8 只标注不设闸，但同样必须用会话派生的根），needsUpgrade 等 2 处，
     // statusView 的 exceptionBlast 1 处（例外的爆炸半径要按**本会话的根**判「工作区外」，
     // 用固定根会让别的项目里的例外被误标/漏标）。
     // 计数与 bad 两条都要守：只查计数会在「新增一处传了固定根」时漏网（计数对、根错），
     // 只查 bad 会在「删掉一处」时漏网（少一处检查就少一道闸，而 bad 仍然为空）。
     ok('isOutside 的每个调用点都传会话派生的根（不得用固定兜底根）',
-      calls.length === 8 && bad.length === 0,
+      calls.length === 9 && bad.length === 0,
       JSON.stringify(bad.length ? bad : calls.length))
   }
 
@@ -11157,8 +11166,8 @@ group('26. 会话记录的编码（recordedEncoding）：edit/insert/write 的�
     !/timeoutMs: timeoutMs \|\| null/.test(ask) && !/entry\.timeoutMs = null/.test(ask))
   // 白名单投影：note 走 L() 投影（bi 对象才能按语言取值），modelReason 原样下发
   // （它是 normalizeText 存下的**字符串**，不需要投影）。
-  ok('★ /permgate/pending 投影带上 cat/deadline/onTimeout/note/modelReason/blast（白名单漏字段即静默退化）',
-    /out\.push\(\{ id: e\.id[\s\S]{0,900}?cat: e\.cat \|\| null, deadline: e\.deadline \|\| null, onTimeout: e\.onTimeout \|\| null, note: e\.note \? L\(e\.note, lang\) : null, modelReason: e\.modelReason \|\| null, blast: e\.blast \|\| null \}\)/.test(src))
+  ok('★ /permgate/pending 投影带上 cat/deadline/onTimeout/note/modelReason/paths/blast（白名单漏字段即静默退化）',
+    /out\.push\(\{ id: e\.id[\s\S]{0,1200}?cat: e\.cat \|\| null, deadline: e\.deadline \|\| null, onTimeout: e\.onTimeout \|\| null, note: e\.note \? L\(e\.note, lang\) : null, modelReason: e\.modelReason \|\| null, paths: Array\.isArray\(e\.paths\) \? e\.paths : \[\], blast: e\.blast \|\| null \}\)/.test(src))
 
   // ── 27d. pre-execute 的异常兜底必须是 fail-safe（★72）────────────
   //
@@ -13047,9 +13056,9 @@ group('23. 路由信任栅栏：两层结构 + 迁移一次性（防回退）')
     !src.includes('function hostOfHeader'))
   // 上游已不再注册的工具名：残留键必须在加载时丢弃，且丢弃结果要落盘
   // （不落盘的话磁盘上一直留着它们，面板行仍来自磁盘旧值）。
-  ok('★★ 失效工具：两份移除名单都在加载时丢弃（写工具 + DSH 已不注册的 cordis 键）',
+  ok('★★ 失效工具：两份移除名单都在加载时丢弃（写工具 + DSH 已不注册的键）',
     src.includes('REMOVED_WRITE_TOOL_SET.has(k) || REMOVED_STALE_TOOL_SET.has(k)') &&
-    /const REMOVED_STALE_TOOLS = \['cordis_define', 'cordis_run', 'cordis_stop', 'cordis_undefine', 'cordis_inspect_self'\]/.test(src))
+    /const REMOVED_STALE_TOOLS = \['cordis_define', 'cordis_run', 'cordis_stop', 'cordis_undefine', 'cordis_inspect_self',\s*'cordis_inspect_list', 'cordis_inspect_query', 'working_directory'\]/.test(src))
   ok('★ 失效工具：丢弃计数驱动落盘（否则磁盘残留键永不被清除）',
     src.includes('stats.dropped++') && src.includes('dropped.dropped > 0'))
   // 清理必须只认精确名单：一刀切删未知键会连用户手填的自定义工具名一起删掉
@@ -15472,12 +15481,19 @@ group('30. 边界根与相对路径解析基准分离（DSH 0.2.1 的 workingDir
     /function isWorkspaceRoot\(p, rootKey, base\) \{[\s\S]{0,300}?absOf\(p, base \? norm\(base\) : rm\.norm\)/.test(src))
 
   // 判定链四个路径分支都必须先绝对化再判 —— 少一处就是一个 fail-open 入口。
+  // apply_patch 的路径在 patchTargetsOf 里绝对化（它有多目标，不走这个单路径形态），
+  // 故这里仍是 4 处。
   const absSites = (src.match(/const fp = absTargetOf\(pathArg\(args\), cwd\)/g) || []).length
   ok('★★ read/image/edit/undo 四个路径分支全部先按 cwd 绝对化（4 处，少一处即 fail-open）',
     absSites === 4, 'sites=' + absSites)
 
-  ok('★★ 四个分支的 isOutside 都传 cwd（不是只传 root）',
-    (src.match(/if \(fp && isOutside\(fp, root, cwd\)\) \{/g) || []).length === 4)
+  // 五处：上述四个分支 + apply_patch 的单目标判定（editTargetDecision）。多目标判定同样
+  // 必须传 cwd —— 只传 root 会让 cd 之后的区外目标判成区内（与单路径那四个分支同一个
+  // fail-open）。判据取「调用实参里有 root 与 cwd 两个」，**不钉外层写法**：外层是
+  // `if (fp && isOutside(...))` 还是先算成 `const outside = ...` 与这条属性无关，
+  // 钉住前者会让一次纯排版重构误报（实测：把 `outside` 提成局部变量后本条变红）。
+  ok('★★ 五个分支的 isOutside 都传 cwd（不是只传 root）',
+    (src.match(/isOutside\(fp, root, cwd\)/g) || []).length === 5)
 
   // commandDecision 是独立函数：cwd 若靠闭包穿透，取到的是 rootOf 内部那个 header.cwd，
   // 口径完全不同。必须显式传参 —— 这条正是实测踩出来的（改前 group20 变红）。
@@ -15642,11 +15658,11 @@ group('30. 边界根与相对路径解析基准分离（DSH 0.2.1 的 workingDir
       'update=' + defOf('schedule_update') + ' delete=' + defOf('schedule_delete'))
     ok('★ 30 list_subagent_models 默认 allow（只读枚举子代理可用的路由）',
       defOf('list_subagent_models') === 'allow', 'list_subagent_models=' + defOf('list_subagent_models'))
-    ok('★ 30 working_directory 默认 allow 且必须在面板清单里（可单独收紧）',
-      defOf('working_directory') === 'allow'
-      // QUICK_PRESET 由 QUICK_DEFAULTS 的键派生，故「在表里」即「在清单里」；
-      // 仍显式断言那条派生关系，避免将来有人把清单改成手写数组时这一条失去意义。
-      && /const QUICK_PRESET = Object\.keys\(QUICK_DEFAULTS\)/.test(src),
+    // working_directory 在 DSH 0.2.2-rc.3 被删除（工具没了），故键必须从表里移除并进
+    // REMOVED_STALE_TOOLS —— 留着就是面板上一行改不动任何东西的设置。
+    // 反例：把它重新加回 QUICK_DEFAULTS 即失败。
+    ok('★ 30 working_directory 已从快捷工具表移除并进失效名单（工具已被 DSH 删除）',
+      defOf('working_directory') === null && /REMOVED_STALE_TOOLS = \[[^\]]*'working_directory'/.test(src),
       'working_directory=' + defOf('working_directory'))
     // run_code：PTC 模式的保留传输工具。默认必须是 ask —— 它执行的程序里可以直接
     // `await import('node:fs')`，这条路径不经任何工具调用、因而不经 tools/pre-execute；
