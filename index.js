@@ -7399,49 +7399,84 @@ export default {
         // 很久、期间用户会 cd，那时按新 cwd 判「是否区外」会与判定侧当时的结论不一致 ——
         // 候选的授权面必须与它声称的判定同源。缺快照时回落 projRoot（两者曾经恒等）。
         const exCwd = entry.projCwd || root
-        const outsideHere = !!(catKey && gate !== catKey && isOutside(entry.value, root, exCwd))
         // 候选文案用的分类名：说明这条候选会放开「哪一类操作」，避免文案与落盘的例外分类不符
         // 标签与设置面板的分类名保持一致（edit 就叫「编辑文件」，不再写「写入/编辑」）
         const KIND_LABEL = { read: ['读取文件', 'file reads'], image: ['读取图片', 'image reads'], edit: ['编辑文件', 'file edits'], undo: ['撤销操作', 'undo actions'] }
         const kindLabel = KIND_LABEL[catKey] || ['此类操作', 'this kind of operation']
-        if (outsideHere) {
-          // 工作区外路径：两道闸各给一条候选。「整个目录」写区外闸与该分类的目录 glob ——
-          // 点一次后该类操作在该目录下都不再询问；「仅此文件」写自身分类例外 + 区外闸的精确路径例外。
-          // 路径先规范化为绝对路径（折叠 .. 与重复分隔符）：判重与落盘值统一基于它。
-          // 含通配符的原文不做折叠——pathResolve 会把 `*` 当普通目录名、被其后的 .. 吃掉
-          // （实测 B:/x/*/../y.txt → B:/x/y.txt），使通配路径被误当成精确路径生成候选。
-          const absVal = hasGlobMeta(entry.value) ? norm(entry.value) : normAbsPath(entry.value, exCwd)
-          // 注意 hasParentSeg(entry.value) 对当前数据**恒为 false**：entry.value 是判定侧
-          // 传下来的目标值，已由 decide() 的 absTargetOf 折叠掉 `..`，对它判父段等于没有守卫。
-          // 曾有一版注释把这里写成「守卫按原始值判定」，那是失效后的状态、与代码不符；
-          // 恢复守卫也无价值 —— 它只挡 `..` 一种写法，AI 直接传绝对路径即可绕过，
-          // 故不恢复，只把事实写清。
-          const globSafe = !hasGlobMeta(entry.value) && !hasParentSeg(entry.value)
-          const glob = globSafe ? dirGlob(absVal) : ''
-          const hasDirGlob = globSafe && alreadyInProject(glob, 'path', gate, root, exCwd)
-          const hasKindGlob = globSafe && alreadyInProject(glob, 'path', catKey, root, exCwd)
-          if (globSafe && (!hasDirGlob || !hasKindGlob)) {
-            // label 就是路径本身（弹窗里最该被看清的东西），范围说明走 hint 小字
-            push(glob, glob, 'path', [{ cat: gate, kind: 'path', value: glob }, { cat: catKey, kind: 'path', value: glob }], t('工作区外访问目录 + ' + kindLabel[0] + '权限', 'Outside workspace · directory + ' + kindLabel[1]))
+        // ── 每个落盘目标各生成一条候选 ────────────────────────────────────────────
+        //
+        // `entry.value` 是**判定结论的代表值**（作出结论的那个目标），不是目标全集。
+        // apply_patch 一次改多个文件，只按 value 生成候选的后果：一条 N 文件 patch 点
+        // 「允许此项」只写 1 个文件的例外，其余 N-1 个仍 ask —— 同一条调用反复弹窗，
+        // 用户要点 N 次才放行。而区内分支**没有目录级候选**（目录 glob 只在区外分支生成），
+        // 所以也没有「一次放行整个目录」的退路。那等于把「一次审批」退化成 N 次，
+        // 与本插件「多目标只弹一次窗」的设计直接矛盾。
+        //
+        // 逐目标生成而不是给 value 拼接：每条候选的 `writes` 必须只含自己那个路径，
+        // 否则用户为一个文件点「允许此项」会连带放行其余文件（授权面被放大）。
+        //
+        // 单目标工具（read/edit/write/undo…）走同一段代码、列表长度为 1，行为不变。
+        const pathList = (entry.tool === PATCH_TOOL && Array.isArray(entry.paths) && entry.paths.length > 1)
+          ? entry.paths.map((p) => String((p && p.path) || '')).filter(Boolean)
+          : [entry.value]
+        // 同一份 patch 里多个目标可能落在同一目录（目录候选的 glob 相同），也可能重复出现
+        // （parsePatchOperations 不按路径去重，move 的源与目标还可以重合）——按**生成的候选值**
+        // 去重，否则弹窗里会并排出现多行 label/value/writes 完全相同的按钮（客户端全量渲染、
+        // 不折叠），用户无法区分；对两行做相反选择还会写出方向冲突的两条例外
+        // （addProjectException 只在同向时去重）。
+        // 键是候选值本身（目录候选是 glob、文件候选是规范化绝对路径，两者不可能相同：
+        // glob 必含 `*`，而文件候选只在原文无通配符时生成）。值在这一步已是规范形态，
+        // 再走 normPathKey 只为与路径同一性键同口径（大小写/斜杠/尾斜杠），
+        // 否则同一路径的两种写法仍会各给一条按钮，而它们落盘后是同一条例外。
+        const seenCand = new Set()
+        const firstSight = (v) => { const k = normPathKey(v); if (seenCand.has(k)) return false; seenCand.add(k); return true }
+        for (const target of pathList) {
+          const outsideHere = !!(catKey && gate !== catKey && isOutside(target, root, exCwd))
+          if (outsideHere) {
+            // 工作区外路径：两道闸各给一条候选。「整个目录」写区外闸与该分类的目录 glob ——
+            // 点一次后该类操作在该目录下都不再询问；「仅此文件」写自身分类例外 + 区外闸的精确路径例外。
+            // 路径先规范化为绝对路径（折叠 .. 与重复分隔符）：判重与落盘值统一基于它。
+            // 含通配符的原文不做折叠——pathResolve 会把 `*` 当普通目录名、被其后的 .. 吃掉
+            // （实测 B:/x/*/../y.txt → B:/x/y.txt），使通配路径被误当成精确路径生成候选。
+            const absVal = hasGlobMeta(target) ? norm(target) : normAbsPath(target, exCwd)
+            // 注意 hasParentSeg(target) 对当前数据**恒为 false**：entry.value / entry.paths
+            // 都是判定侧传下来的目标值，已由 decide() 的 absTargetOf 折叠掉 `..`，对它判父段
+            // 等于没有守卫。曾有一版注释把这里写成「守卫按原始值判定」，那是失效后的状态、
+            // 与代码不符；恢复守卫也无价值 —— 它只挡 `..` 一种写法，AI 直接传绝对路径即可绕过。
+            const globSafe = !hasGlobMeta(target) && !hasParentSeg(target)
+            const glob = globSafe ? dirGlob(absVal) : ''
+            const hasDirGlob = globSafe && alreadyInProject(glob, 'path', gate, root, exCwd)
+            const hasKindGlob = globSafe && alreadyInProject(glob, 'path', catKey, root, exCwd)
+            if (globSafe && (!hasDirGlob || !hasKindGlob) && firstSight(glob)) {
+              // label 就是路径本身（弹窗里最该被看清的东西），范围说明走 hint 小字
+              push(glob, glob, 'path', [{ cat: gate, kind: 'path', value: glob }, { cat: catKey, kind: 'path', value: glob }], t('工作区外访问目录 + ' + kindLabel[0] + '权限', 'Outside workspace · directory + ' + kindLabel[1]))
+            }
+            const fileVal = absVal
+            // 判重按该候选实际要写的**全部分类**判定：它同时写 catKey 与区外闸两条例外，
+            // 只要其中一道闸还没有等价例外就得给出候选——否则用户补不上那道闸，只能改选
+            // 「整个目录」，精确授权被迫放大为目录级授权。
+            const fileWrites = [{ cat: catKey, kind: 'path', value: fileVal }, { cat: gate, kind: 'path', value: fileVal }]
+            // 按候选实际要写的两个分类（catKey + 区外闸）各自判重：任一道闸缺等价例外即给候选。
+            // 注：能走到这里就说明至少一道闸没命中等价例外（两道都命中时 resolveCategory 直接
+            // 返回 allow/deny、不会弹窗），因此 covered 当前恒为 false——保留它是防御性冗余，
+            // 用来表达「两条写入目标各自判重」的语义，避免未来弹窗流程变更后候选被误隐藏。
+            const covered = fileWrites.every((w) => alreadyInProject(w.value, 'path', w.cat, root, exCwd))
+            // 文件候选只要求原文无通配符：含 .. 的原文已被规范化成精确绝对路径，可以安全给候选
+            if (!hasGlobMeta(target) && !covered && firstSight(fileVal)) {
+              push(fileVal, fileVal, 'path', fileWrites, t('工作区外访问文件 + ' + kindLabel[0] + '权限', 'Outside workspace · file + ' + kindLabel[1]))
+            }
+          } else if (!hasGlobMeta(target)) {
+            // 工作区内同样走规范化单点，避免同一份配置里两种路径写法并存
+            const absVal = normAbsPath(target, exCwd)
+            // 判重与写入分类都必须用 catKey（工具所属分类），不能用 entry.cat —— 后者是判定结论的
+            // 「作出结论的那道闸」，多目标 patch 同档区外优先会让它变成区外写闸（decide 的
+            // PATCH_TOOL 分支），于是区内目标会往区外闸的例外表里写一条区内路径：那张表只在
+            // 区外路径上查询（outsideMatrix），这条永不命中，而判重按同一分类又把候选认作
+            // 「已表态」—— 用户再也无法从弹窗放行这个文件。
+            if (!alreadyInProject(absVal, 'path', catKey, root, exCwd) && firstSight(absVal)) {
+              push(absVal, absVal, 'path', [{ cat: catKey, kind: 'path', value: absVal }])
+            }
           }
-          const fileVal = absVal
-          // 判重按该候选实际要写的**全部分类**判定：它同时写 catKey 与区外闸两条例外，
-          // 只要其中一道闸还没有等价例外就得给出候选——否则用户补不上那道闸，只能改选
-          // 「整个目录」，精确授权被迫放大为目录级授权。
-          const fileWrites = [{ cat: catKey, kind: 'path', value: fileVal }, { cat: gate, kind: 'path', value: fileVal }]
-          // 按候选实际要写的两个分类（catKey + 区外闸）各自判重：任一道闸缺等价例外即给候选。
-          // 注：能走到这里就说明至少一道闸没命中等价例外（两道都命中时 resolveCategory 直接
-          // 返回 allow/deny、不会弹窗），因此 covered 当前恒为 false——保留它是防御性冗余，
-          // 用来表达「两条写入目标各自判重」的语义，避免未来弹窗流程变更后候选被误隐藏。
-          const covered = fileWrites.every((w) => alreadyInProject(w.value, 'path', w.cat, root, exCwd))
-          // 文件候选只要求原文无通配符：含 .. 的原文已被规范化成精确绝对路径，可以安全给候选
-          if (!hasGlobMeta(entry.value) && !covered) {
-            push(fileVal, fileVal, 'path', fileWrites, t('工作区外访问文件 + ' + kindLabel[0] + '权限', 'Outside workspace · file + ' + kindLabel[1]))
-          }
-        } else if (!hasGlobMeta(entry.value)) {
-          // 工作区内同样走规范化单点，避免同一份配置里两种路径写法并存
-          const absVal = normAbsPath(entry.value, exCwd)
-          if (!alreadyInProject(absVal, 'path', entry.cat, root, exCwd)) push(absVal, absVal, 'path')
         }
       }
       // 其余分类无「例外」候选：快捷工具（web_search/skill 等）走 quickTools 设置；

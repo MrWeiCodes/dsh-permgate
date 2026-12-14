@@ -655,6 +655,30 @@ group('2b. apply_patch：多文件目标进 edit 分类，取更严者，只弹�
       Array.isArray(r.item && r.item.argLines) && r.item.argLines.length === 2
       && r.item.argLines[0].label === '新增' && r.item.argLines[1].label === '修改',
       JSON.stringify(r.item && r.item.argLines))
+    // 候选必须覆盖**每一个**目标：entry.value 只是判定结论的代表值（作出结论的那个），
+    // 不是目标全集。只按它生成候选时，一条 N 文件 patch 点「允许此项」只写 1 个文件的
+    // 例外，其余 N-1 个仍 ask —— 同一条调用反复弹窗、用户要点 N 次，与「多目标只弹一次窗」
+    // 的设计直接矛盾。而区内分支没有目录级候选，也没有「一次放行整个目录」的退路。
+    //
+    // 每条候选的 writes 必须**只含自己那个路径**：串在一起时，为一个文件点「允许此项」
+    // 会连带放行其余文件（授权面被放大），比「要点 N 次」更糟。
+    {
+      const cands = (r.item && r.item.candidates) || []
+      const candPaths = cands.map((c) => c.value).sort()
+      const want = paths.map((x) => x.path).sort()
+      ok('★★ apply_patch 每个目标各有一条候选（否则一条 N 文件 patch 要点 N 次）',
+        cands.length === want.length && JSON.stringify(candPaths) === JSON.stringify(want),
+        JSON.stringify({ got: candPaths, want }))
+      const leaked = cands.filter((c) => {
+        const vals = (c.writes || []).map((w) => w.value)
+        // 判据只问「有没有指向别人的路径」：区内候选的 writes 恒为单条，若先要求
+        // `vals.length > 1` 再比，这类候选永远进不了判据，「为 B 点允许却写入 A 的例外」
+        // 就漏判了。区外双写候选是 [自身, 自身]，对本判据仍为 false，不会误报。
+        return vals.some((v) => v !== c.value)
+      })
+      ok('★★ apply_patch 每条候选的 writes 只含自己的路径（否则点一个放行全部）',
+        leaked.length === 0, JSON.stringify(leaked.map((c) => ({ v: c.value, w: (c.writes || []).map((x) => x.value) }))))
+    }
     // 一次 patch 只弹一次：池里只该有这一条。
     const list = await callRoute(host.routes, 'GET', '/permgate/pending')
     const mine = (Array.isArray(list.data) ? list.data : []).filter((x) => x.tool === 'apply_patch')

@@ -1358,7 +1358,10 @@ ok('图片详情默认展开并自动预取（读图时直接看到缩略图）'
 // 防回退：工作区外审批给两条候选（整个目录 / 仅此文件），且「仅此文件」写两条例外（自身分类 + 区外闸精确路径）
 // 判据同步改为闸归属单点：`outsideHere` 现在由 outsideGateOf(catKey) 派生，
 // 断言保住的是**语义**（区外路径 → 两条候选分支），不是某个具体字面量。
-ok('工作区外 path 审批给两条候选', src.includes('const gate = outsideGateOf(catKey)') && src.includes('const outsideHere = !!(catKey && gate !== catKey && isOutside(entry.value, root, exCwd))') && src.includes('function pathToolCat(name, args, exec) {') && src.includes('toolCat: pathToolCat(exec.name, exec.arguments, exec)'))
+// 判据从 entry.value 改为逐目标变量 target（apply_patch 一个 entry 有多个目标，
+// 只按 value 生成候选时一条 N 文件 patch 要点 N 次才放行）。语义不变：
+// 仍是「区外路径 → 目录 glob + 精确文件两条分支」，只是对每个目标各算一次。
+ok('工作区外 path 审批给两条候选', src.includes('const gate = outsideGateOf(catKey)') && src.includes('const outsideHere = !!(catKey && gate !== catKey && isOutside(target, root, exCwd))') && src.includes('function pathToolCat(name, args, exec) {') && src.includes('toolCat: pathToolCat(exec.name, exec.arguments, exec)'))
 ok('「仅允许此文件」写自身分类 + 区外闸精确路径两条例外（值取归一化路径）', src.includes("{ cat: catKey, kind: 'path', value: fileVal }, { cat: gate, kind: 'path', value: fileVal }") && src.includes('const cand = r.id ? (entry.candidates || []).find((c) => c.id === r.id) : null') && cli.includes('({ id: c.id, value: c.value, kind: c.kind, decision: sel[c.id] })'))
 ok('「整个目录」同时写区外闸与自身分类的 glob', src.includes("{ cat: gate, kind: 'path', value: glob }, { cat: catKey, kind: 'path', value: glob }") && src.includes('const hasKindGlob = globSafe && alreadyInProject(glob'))
 // 防回退：缩略图像素上限、落盘分类/类型自洽、reason 前缀跟随决定闸、read 复用预检单点
@@ -1367,7 +1370,7 @@ ok('拒绝候选不落区外闸例外（单点过滤，候选与旧形态共用�
 ok('同值相反 action 不再静默覆盖历史例外（守卫按同向判定）', (src.match(/findIndex\(\(r\) => cmdExcKey\(r\.match\) === key && r\.action === decision\)/g) || []).length === 1 && src.includes('pathKey(r.path, rootKey) === pathKey(value, rootKey) && r.action === decision') && !src.includes('idx !== -1 && c.exceptions[idx].action === decision') && src.includes('const item = build({ path: normAbsPath(value, rootKey) })') && src.includes('const item = build({ match: value })'))
 // 原本计数为 2（面板路由 + perm_add_exception 工具）；工具移除后只剩面板路由这一处
 ok('例外写入统一走 addProjectException（不再尾部 push）', (src.match(/addProjectException\(a\.category|addProjectException\(args\.category/g) || []).length === 1 && !src.includes('block[a.category].exceptions.push(e)') && !src.includes('block[args.category].exceptions.push(e)'))
-ok('含通配符/.. 的原文不生成目录 glob 候选（守卫作用于原始值）', src.includes('const hasParentSeg =') && src.includes('const globSafe = !hasGlobMeta(entry.value) && !hasParentSeg(entry.value)'))
+ok('含通配符/.. 的原文不生成目录 glob 候选（守卫作用于原始值）', src.includes('const hasParentSeg =') && src.includes('const globSafe = !hasGlobMeta(target) && !hasParentSeg(target)'))
 ok('预算内图片只读一次盘（嗅探与内联共用缓冲）', src.includes('whole = await fsService.readBytes(target, undefined, IMAGE_MAX_BYTES)') && src.includes('const bytes = whole || await fsService.readBytes'))
 ok('写入缺省作用域与删除侧一致（缺省全局，候选显式项目块）', src.includes("const target = o.target === 'project' ? 'project' : 'global'") && src.includes("addProjectException(cat, kind, value, decision, entryRoot, { target: 'project' })") && !src.includes('function addProjectRule'))
 // 判据是 finalActionOf（不是 `decision === 'deny'`）：`auto + 回落 deny` 在执行侧就是
@@ -1406,7 +1409,7 @@ ok('read/image 详情复用预检单点且跳过体积闸', (src.match(/skipSize
 // 通配符仍由 hasGlobMeta 拦下。旧形态（无 id）按 value 反查候选复用 writes
 // 注：原判据里「匹配两侧同一个 base」已剔除 —— 那正是缺陷（配置侧跟随可被 AI 改写的 cwd）。
 // 这里只留「两侧都经 normAbsPath 规范化」；基准分离由 group 30 精确守。
-ok('路径两侧都规范化 + 文件级候选按全部分类判重 + 通配符仍拦', src.includes('function normAbsPath(p, root)') && src.includes('const absVal = hasGlobMeta(entry.value) ? norm(entry.value) : normAbsPath(entry.value, exCwd)') && /if \(kind === 'path'\) return matchGlob\(normAbsPath\(r\.path, [^)]*\), normAbsPath\(value, [^)]*\)\)/.test(src) && src.includes('const fileWrites = [{ cat: catKey, kind: \'path\', value: fileVal }, { cat: gate, kind: \'path\', value: fileVal }]') && src.includes("fileWrites.every((w) => alreadyInProject(w.value, 'path', w.cat, root, exCwd))") && src.includes('const hasGlobMeta = (p) =>'))
+ok('路径两侧都规范化 + 文件级候选按全部分类判重 + 通配符仍拦', src.includes('function normAbsPath(p, root)') && src.includes('const absVal = hasGlobMeta(target) ? norm(target) : normAbsPath(target, exCwd)') && /if \(kind === 'path'\) return matchGlob\(normAbsPath\(r\.path, [^)]*\), normAbsPath\(value, [^)]*\)\)/.test(src) && src.includes('const fileWrites = [{ cat: catKey, kind: \'path\', value: fileVal }, { cat: gate, kind: \'path\', value: fileVal }]') && src.includes("fileWrites.every((w) => alreadyInProject(w.value, 'path', w.cat, root, exCwd))") && src.includes('const hasGlobMeta = (p) =>'))
 ok('旧形态 rules 按 value 反查候选复用 writes', src.includes('const byValue = (entry.candidates || []).find((c) => c.value === String(r.value))'))
 // 防回退：例外删除必须是单点且严格按 id 删除，并回传同路径剩余条目数供 UI 提示
 // 原本计数为 2（面板路由 + perm_remove_exception 工具）；工具移除后只剩面板路由
@@ -1712,7 +1715,7 @@ ok('decide 不再硬编码放行 perm_*', !src.includes("name.indexOf('perm_') =
 // ─────────────────────────────────────────────────────────────
 group('12. 审批弹窗候选文案与路径口径')
 ok('候选分类标签与设置面板一致（不再写「写入/编辑」）', !src.includes("'写入/编辑'") && src.includes("edit: ['编辑文件', 'file edits']"))
-ok('两条候选路径写法一致（均取规范化绝对路径）', src.includes('const absVal = normAbsPath(entry.value, exCwd)') && src.includes('const fileVal = absVal') && src.includes("push(fileVal, fileVal, 'path',") && !src.includes(") + entry.value, entry.value, 'path'"))
+ok('两条候选路径写法一致（均取规范化绝对路径）', src.includes('const absVal = normAbsPath(target, exCwd)') && src.includes('const fileVal = absVal') && src.includes("push(fileVal, fileVal, 'path',") && !src.includes(") + entry.value, entry.value, 'path'"))
 ok('判重/去重/匹配三处共用 pathKey（同一路径不同写法不重复写入、且能命中）', src.includes('function pathKey(p, root)') && src.includes('return normPathKey(normAbsPath(p, root))') && src.includes('pathKey(r.path, root) === pathKey(value, cwd || root)') && (function () { const i = src.indexOf('function normAbsPath'); const j = src.indexOf('function pathKey'); return i >= 0 && j > i && src.slice(i, j).indexOf("indexOf('://')") !== -1 })())
 ok('相对 glob 不被绝对化（glob 不是文件路径，只做斜杠归一）', (function () { const i = src.indexOf('function normAbsPath'); const j = src.indexOf('function pathKey'); const body = i >= 0 && j > i ? src.slice(i, j) : ''; return body.indexOf('if (/[*?]/.test(s)) return s') !== -1 && body.indexOf('glob 不是文件路径') !== -1 })())
 
