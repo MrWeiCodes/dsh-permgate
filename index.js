@@ -11603,11 +11603,13 @@ function run(argv) {
       } catch (e) { return false }
     }
     // 第一层：官方 connection service 的 Host/Origin 栅栏 + 令牌认证。
-    // 返回 401/403/503 表示拒绝，undefined 表示放行；null 表示「该 service 不可用，请走兜底」。
+    // 返回 401/403 表示拒绝，undefined 表示放行；null 表示「该 service 不可用，请走兜底」。
     // lastFenceTag 同步写入响应头 x-permgate-fence，便于在 DevTools 里一眼看出是哪一层做的判定。
     //
     // 0.3.0 的路由已声明 auth: 'required'，webServer 会在调用 handler **之前**完成 admit()：
     // 不信任的来源/缺凭据直接回 401/403/503 纯文本，成功则把已认证的 peer 作为第三个参数传入。
+    // 其中 503（认证服务未就绪）只可能由 webServer 自己发出、handler 根本不会被调用 ——
+    // 故本函数的返回域里没有 503，宿主侧也不需要为它准备分支。
     // 因此这里直接用 peer 判定，不再自己调用 conn.admit()——后者看似等价，实际会踩 Cordis 的
     // traceable proxy：ctx.get('connection') 返回带 associate='connection' 的代理，调用 admit()
     // 时内部的 this.authentication 会被改写成对 'connection.authentication' 的注入访问，
@@ -11663,7 +11665,6 @@ function run(argv) {
         if (typeof res.setHeader === 'function') res.setHeader('x-permgate-fence', lastFenceTag)
         if (official) {
           logFenceRejection(req, official)
-          if (official === 503) return json(res, { error: 'authentication unavailable: retry shortly', code: 'authentication-unavailable' }, 503)
           return json(res, official === 401
             ? { error: 'unauthorized: reopen the URL printed by dsh web to authenticate this browser', code: 'unauthenticated' }
             : { error: 'forbidden: request is not from the trusted browser origin', code: 'untrusted-origin' }, official)

@@ -568,12 +568,19 @@ window.__ModuleLoader__.load({
 			// Array.isArray 兜底变成空数组 —— 审批卡片凭空消失、用户点不到任何按钮，而这类审批按设计
 			// 会一直等下去。故统一在此转成可识别的错误，让各调用方已有的 catch / r.error 分支去报。
 			// 注意 0.3.0 的另一条拒绝路径：webServer 自身（auth: 'required'）直接回纯文本
-			// 'unauthorized'/'forbidden'，没有插件的 JSON code。下面按**状态码**补齐 code，
-			// 否则 isFenceError 认不出 → SSE 探测不停止 → 3 秒一次空轮询，用户只看到「没有待审批」。
+			// 'unauthorized'/'forbidden'/'authentication unavailable'，没有插件的 JSON code。
+			// 下面按**状态码**补齐 code，否则 isFenceError 认不出 → SSE 探测不停止 → 3 秒一次空轮询，
+			// 用户只看到「没有待审批」。
+			//
+			// 503 补的是 `authentication-unavailable` 而不是两个栅栏 code：它是**暂时性**故障
+			// （认证服务未就绪），不是「这个浏览器不被信任」。混进栅栏会让 fenceBlocked 被置上，
+			// 而该标记一旦设置就不再建连、只有 retryEvents() 能清（当前无调用点）—— 服务恢复后
+			// 页面反而不会自愈，比空轮询更糟。故它只走普通断线的重连路径，这里只负责给出可读文案。
 			function fenceErrorOf(r) {
 				if (!r || typeof r !== 'object') return null;
 				if (r.code === 'untrusted-origin') return T('panel.fenceUntrusted');
 				if (r.code === 'unauthenticated') return T('panel.fenceUnauthenticated');
+				if (r.code === 'authentication-unavailable') return T('panel.fenceUnavailable');
 				return null;
 			}
 			// 非 2xx 一律 reject：调用方走各自已有的错误分支（报错、不误渲染），
@@ -587,8 +594,8 @@ window.__ModuleLoader__.load({
 						// JSON 解析失败（DSH 自己的纯文本拒绝）时按状态码合成 code。
 						// 有 JSON code 的仍以宿主给的为准，不覆盖插件自己更精确的判定。
 						const body = (raw && typeof raw === 'object') ? raw
-							: ((r.status === 401 || r.status === 403)
-								? { code: r.status === 401 ? 'unauthenticated' : 'untrusted-origin' }
+							: ((r.status === 401 || r.status === 403 || r.status === 503)
+								? { code: r.status === 401 ? 'unauthenticated' : (r.status === 503 ? 'authentication-unavailable' : 'untrusted-origin') }
 								: raw);
 						const err = new Error(fenceErrorOf(body) || (body && body.error) || ('HTTP ' + r.status));
 						err.status = r.status;
@@ -2088,6 +2095,7 @@ window.__ModuleLoader__.load({
 				'panel.saveErr': '保存错误：',
 				'panel.fenceUntrusted': '请求来源不受信任，已被权限网关拒绝（403）。请从 dsh web 打印的本机地址重新打开本页面。',
 				'panel.fenceUnauthenticated': '浏览器凭据缺失或已过期（401）。请从 dsh web 打印的地址重新打开本页面以完成认证。',
+				'panel.fenceUnavailable': '认证服务暂时不可用（503），权限网关无法完成准入判定。稍等片刻会自动重试，无需重新打开页面。',
 				'panel.tabGlobal': '全局',
 				'panel.tabProject': '项目',
 				'panel.tabAuto': '自动审批',
@@ -2624,6 +2632,7 @@ window.__ModuleLoader__.load({
 				'panel.saveErr': 'Save error: ',
 				'panel.fenceUntrusted': 'Request origin is not trusted; rejected by the permission gateway (403). Reopen this page from the local URL printed by dsh web.',
 				'panel.fenceUnauthenticated': 'Browser credentials are missing or expired (401). Reopen this page from the URL printed by dsh web to authenticate.',
+				'panel.fenceUnavailable': 'Authentication service is temporarily unavailable (503), so the permission gateway cannot admit this request. It retries automatically in a moment; no need to reopen the page.',
 				'panel.tabGlobal': 'Global',
 				'panel.tabProject': 'Project',
 				'panel.tabAuto': 'Auto review',

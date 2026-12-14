@@ -13040,8 +13040,9 @@ group('23. 路由信任栅栏：两层结构 + 迁移一次性（防回退）')
     src.includes('conn.requestRejection({ headers: req.headers || {} })'))
   ok('★★ 栅栏：不重复调用 conn.admit()（Cordis traceable proxy 会抛 without inject），也不释放 webServer 的 peer',
     !src.includes('const admission = conn.admit(') && !src.includes('Promise.resolve(admission.peer.dispose())'))
-  ok('★ 栅栏：路由注册显式声明 auth: required（不依赖 0.3.0 默认值）',
-    src.includes("path: '/permgate', handler: routePermgate, auth: 'required'"))
+  // `auth: 'required'` 的注册形态由 smoke 的运行时断言（routes[0].auth === 'required'）覆盖：
+  // 那是路由注册的真实产物，换一种写法只要行为正确仍能通过；这里再钉一遍源码字符串
+  // 只会让同一行为有两处维护点。
   // connection 必须可选获取而非硬 inject：Electron/shell 载体与测试宿主可能没有它，
   // 写进 inject 会让插件整体加载失败
   ok('★ 栅栏：connection 走 ctx.get 可选获取（硬 inject 会让无该 service 的宿主加载失败）',
@@ -13049,10 +13050,12 @@ group('23. 路由信任栅栏：两层结构 + 迁移一次性（防回退）')
   // 兜底栅栏必须只在第一层不可用时生效（否则伪造头又能写盘，等于修复失效）
   ok('★★ 栅栏：兜底判据只在 connection 不可用时生效（official === null）',
     src.includes('if (official === null && !trustRouteRequest(req))'))
-  // 401 / 403 / 503 语义必须区分：403=来源不可信，401=缺凭据，503=认证服务故障
-  ok('★ 栅栏：401/403/503 语义区分且带可识别 code（客户端据此提示，而不是渲染假配置）',
+  // 401 / 403 语义必须区分：403=来源不可信，401=缺凭据。
+  // 503（认证服务未就绪）不在此列：它只可能由 webServer 在 handler 之前发出，
+  // 本插件的 officialRejection 根本收不到，故宿主侧没有、也不该有 503 分支。
+  ok('★ 栅栏：401/403 语义区分且带可识别 code（客户端据此提示，而不是渲染假配置）',
     src.includes("code: 'unauthenticated'") && src.includes("code: 'untrusted-origin'") &&
-    src.includes("code: 'authentication-unavailable'") && src.includes('official === 401'))
+    src.includes('official === 401') && !src.includes("code: 'authentication-unavailable'"))
   // 被拒日志必须限速：EventSource 对 403 会持续重连，无限速会刷满日志
   ok('★ 栅栏：被拒日志限速（避免 EventSource 重连刷屏）',
     src.includes('FENCE_LOG_WINDOW_MS') && src.includes('fenceLogSuppressed'))
@@ -13085,10 +13088,25 @@ group('23. 路由信任栅栏：两层结构 + 迁移一次性（防回退）')
     cli.includes('if (!r.ok)') && cli.includes('fenceErrorOf(body)'))
   ok('★ 客户端：非栅栏的非 2xx 仍透传宿主错误文案（decide 500 / 未知路由 404 的真实原因不能丢）',
     cli.includes("fenceErrorOf(body) || (body && body.error) || ('HTTP ' + r.status)"))
-  ok('★ 客户端：DSH 自身纯文本 401/403 按状态码补齐 code（否则 SSE 认不出，3 秒空轮询）',
-    cli.includes("r.status === 401 ? 'unauthenticated' : 'untrusted-origin'"))
+  ok('★ 客户端：DSH 自身纯文本 401/403/503 按状态码补齐 code（否则用户只看到 HTTP 503）',
+    cli.includes("r.status === 401 ? 'unauthenticated' : (r.status === 503 ? 'authentication-unavailable' : 'untrusted-origin')"))
+  // 判据必须切出 isFenceError 的**函数体**再查，不能用整份源码的子串匹配：
+  // 往条件里追加 `&& e.code !== 'authentication-unavailable'` 时原子串仍然存在，
+  // includes 恒为真、注入验证不会变红（实测）。
+  ok('★ 客户端：503 有可读文案，且不当作栅栏拒绝（否则 fenceBlocked 置上后服务恢复也不重连）',
+    cli.includes("if (r.code === 'authentication-unavailable') return T('panel.fenceUnavailable')") &&
+    (function () {
+      const i = cli.indexOf('function isFenceError')
+      if (i < 0) return false
+      const j = cli.indexOf('\n', cli.indexOf('return true', i))
+      const body = cli.slice(i, j > i ? j : i + 400)
+      return body.indexOf('untrusted-origin') !== -1 && body.indexOf('unauthenticated') !== -1 &&
+        body.indexOf('authentication-unavailable') === -1
+    })())
   ok('★ 客户端：栅栏文案中英齐备', cli.includes("'panel.fenceUntrusted'") && cli.includes("'panel.fenceUnauthenticated'") &&
-    cli.includes('Request origin is not trusted') && cli.includes('Browser credentials are missing'))
+    cli.includes("'panel.fenceUnavailable'") &&
+    cli.includes('Request origin is not trusted') && cli.includes('Browser credentials are missing') &&
+    cli.includes('Authentication service is temporarily unavailable'))
   // EventSource 对栅栏拒绝必须停止重连并上报（否则面板永远停在「没有待审批」的假象里）
   ok('★ 客户端：SSE 被栅栏拒绝时停止重连并上报（普通断线仍交给自动重连）',
     cli.includes('fenceBlocked') && cli.includes("e.code !== 'untrusted-origin' && e.code !== 'unauthenticated'") &&
