@@ -11541,13 +11541,15 @@ function run(argv) {
     //
     // 两层，按可靠性从高到低：
     //
-    // 【第一层 · 真凭据】DSH 的 `connection` service 暴露 requestRejection()，内部是
-    // 官方的 Host/Origin 栅栏 + **浏览器会话令牌认证**（HttpOnly/SameSite=Strict 的签名
-    // cookie，Path=/ 故本路由也收得到；未认证返回 401）。它同时接受官方认可的
+    // 【第一层 · 真凭据】路由注册时声明 auth: 'required'，由 DSH 的 webServer 在调用
+    // handler 之前完成官方准入判定：Host/Origin 栅栏 + **浏览器会话令牌认证**
+    // （HttpOnly/SameSite=Strict 的签名 cookie；未认证返回 401）。它同时接受官方认可的
     // trustedHosts（LAN 字面量、`--trusted-host`），因此 LAN/反代部署不会被误伤。
-    // 能用就用它——这是唯一真正区分「操作员浏览器」与「本机任意进程」的东西。
-    // 用 ctx.get('connection') 可选获取而非写进 inject：Electron/shell 载体与测试宿主
-    // 可能没有该 service，硬 inject 会让插件整体加载失败。
+    // 成功时 webServer 把已认证的 peer 作为 handler 第三个参数传入——插件只需看它是否
+    // 存在，既不重复 admit，也不释放它（所有权在 webServer）。这是唯一真正区分
+    // 「操作员浏览器」与「本机任意进程」的东西。
+    // 旧版 DSH 没有 auth 选项与 peer 参数，保留 requestRejection() 分支维持旧版栅栏强度；
+    // connection 走 ctx.get 可选获取而非硬 inject，避免无该 service 的宿主加载失败。
     //
     // 【第二层 · 兜底栅栏】拿不到 connection 时退到下面这套请求头判据。必须说清它的
     // 真实强度：**它不是认证，只防 DNS rebinding 与跨站请求**。官方 isTrustedApiRequest
@@ -11601,14 +11603,41 @@ function run(argv) {
       } catch (e) { return false }
     }
     // 第一层：官方 connection service 的 Host/Origin 栅栏 + 令牌认证。
-    // 返回 401/403 表示拒绝，undefined 表示放行；null 表示「该 service 不可用，请走兜底」。
-    function officialRejection(req) {
+    // 返回 401/403/503 表示拒绝，undefined 表示放行；null 表示「该 service 不可用，请走兜底」。
+    // lastFenceTag 同步写入响应头 x-permgate-fence，便于在 DevTools 里一眼看出是哪一层做的判定。
+    //
+    // 0.3.0 的路由已声明 auth: 'required'，webServer 会在调用 handler **之前**完成 admit()：
+    // 不信任的来源/缺凭据直接回 401/403/503 纯文本，成功则把已认证的 peer 作为第三个参数传入。
+    // 因此这里直接用 peer 判定，不再自己调用 conn.admit()——后者看似等价，实际会踩 Cordis 的
+    // traceable proxy：ctx.get('connection') 返回带 associate='connection' 的代理，调用 admit()
+    // 时内部的 this.authentication 会被改写成对 'connection.authentication' 的注入访问，
+    // 而本插件没有 inject 它，于是抛 "cannot get property ... without inject" → 退回兜底 → GUI 全 403。
+    // 用 webServer 给的 peer 还顺带免掉了「自己 admit 出的 peer 必须 dispose」的泄漏问题：
+    // 这个 peer 的所有权在 webServer，插件不能也不应该释放它。
+    let lastFenceTag = 'unknown'
+    function officialRejection(req, peer) {
+      if (peer !== undefined && peer !== null) {
+        lastFenceTag = 'webserver-peer'
+        return undefined
+      }
       try {
         const conn = ctx.get('connection')
-        if (!conn || typeof conn.requestRejection !== 'function') return null
-        const r = conn.requestRejection({ headers: req.headers || {} })
-        return r === 401 || r === 403 ? r : undefined
-      } catch (e) { return null }
+        if (!conn) { lastFenceTag = 'no-connection'; return null }
+        // 旧版兼容：DSH <0.3.0 只有 requestRejection()，语义与上面一致。
+        if (typeof conn.requestRejection === 'function') {
+          const r = conn.requestRejection({ headers: req.headers || {} })
+          lastFenceTag = 'legacy-' + (r === undefined ? 'ok' : r)
+          return r === 401 || r === 403 ? r : undefined
+        }
+        // 新 DSH 但没有 peer（例如直接调用 handler 的非 HTTP 场景）：不能信任请求头栅栏，
+        // 退回第二层由调用方处理；webServer 的正常 HTTP 路径不会走到这里。
+        lastFenceTag = 'no-peer'
+        return null
+      } catch (e) {
+        lastFenceTag = 'error:' + String((e && e.message) || e).replace(/[\r\n]+/g, ' ').slice(0, 160)
+        console.warn('[permgate] official fence threw:', e)
+        return null
+      }
     }
     // 被拒日志限速：EventSource 对 403 会持续自动重连，若每个请求都打一行，
     // 一个打开着的设置页就能刷满日志。按「来源 + 判定结果」在时间窗内只记首条。
@@ -11624,14 +11653,17 @@ function run(argv) {
       console.warn('[permgate] route rejected by trust fence:', status, (req.method || '?'), req.url || '?', extra)
     }
 
-    async function routePermgate(req, res) {
+    async function routePermgate(req, res, peer) {
       try {
         // 信任栅栏先于一切分支：拒绝的请求不解析路径、不读 body、不触碰配置。
         // 状态码语义与官方 /api 对齐：403 = 来源不可信（Host/Origin 栅栏），
         // 401 = 来源可信但缺浏览器凭据（需从 dsh web 打印的 URL 重新进入）。
-        const official = officialRejection(req)
+        const official = officialRejection(req, peer)
+        // 诊断头：无论放行还是拒绝都带上判定来源，方便排查 403 到底出自哪一层。
+        if (typeof res.setHeader === 'function') res.setHeader('x-permgate-fence', lastFenceTag)
         if (official) {
           logFenceRejection(req, official)
+          if (official === 503) return json(res, { error: 'authentication unavailable: retry shortly', code: 'authentication-unavailable' }, 503)
           return json(res, official === 401
             ? { error: 'unauthorized: reopen the URL printed by dsh web to authenticate this browser', code: 'unauthenticated' }
             : { error: 'forbidden: request is not from the trusted browser origin', code: 'untrusted-origin' }, official)
@@ -12422,7 +12454,7 @@ function run(argv) {
       }
     }
 
-    onDispose(ctx.webServer.register({ kind: 'prefix', path: '/permgate', handler: routePermgate }))
+    onDispose(ctx.webServer.register({ kind: 'prefix', path: '/permgate', handler: routePermgate, auth: 'required' }))
     onDispose(() => {
       pendingApprovalsClosed = true
       // 注册路由的生命周期结束后，让浏览器重连，不能继续绑定已经停用的世代。

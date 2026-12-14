@@ -13028,9 +13028,20 @@ group('23. 路由信任栅栏：两层结构 + 迁移一次性（防回退）')
 // 「第一层是否真的被调用」，而这一点一旦被改回兜底，smoke 也可能因为
 // 兜底恰好放行而看不出来（实测过）。
 {
-  // 第一层必须存在且是首选判据：官方 connection service 的令牌认证
-  ok('★ 栅栏：优先走官方 connection 的 requestRejection（真凭据，不是请求头指纹）',
-    src.includes("const conn = ctx.get('connection')") && src.includes('conn.requestRejection({ headers: req.headers || {} })'))
+  // 第一层必须存在且是首选判据：0.3.0 起 webServer 在 auth:'required' 下已完成 admit，
+  // 并把已认证的 peer 作为 handler 第三个参数传入；插件直接看 peer，不重复调用 admit。
+  // 绝不能再走 ctx.get('connection').admit()：Cordis traceable proxy 会把 this.authentication
+  // 改写成对 connection.authentication 的注入访问，未 inject 的插件上下文会抛错、退回兜底 403。
+  ok('★ 栅栏：0.3.0+ 用 webServer 传入的 peer 判定，且保留 requestRejection 兼容分支',
+    src.includes('async function routePermgate(req, res, peer)') &&
+    src.includes('function officialRejection(req, peer)') &&
+    src.includes("lastFenceTag = 'webserver-peer'") &&
+    src.includes("typeof conn.requestRejection === 'function'") &&
+    src.includes('conn.requestRejection({ headers: req.headers || {} })'))
+  ok('★★ 栅栏：不重复调用 conn.admit()（Cordis traceable proxy 会抛 without inject），也不释放 webServer 的 peer',
+    !src.includes('const admission = conn.admit(') && !src.includes('Promise.resolve(admission.peer.dispose())'))
+  ok('★ 栅栏：路由注册显式声明 auth: required（不依赖 0.3.0 默认值）',
+    src.includes("path: '/permgate', handler: routePermgate, auth: 'required'"))
   // connection 必须可选获取而非硬 inject：Electron/shell 载体与测试宿主可能没有它，
   // 写进 inject 会让插件整体加载失败
   ok('★ 栅栏：connection 走 ctx.get 可选获取（硬 inject 会让无该 service 的宿主加载失败）',
@@ -13038,9 +13049,10 @@ group('23. 路由信任栅栏：两层结构 + 迁移一次性（防回退）')
   // 兜底栅栏必须只在第一层不可用时生效（否则伪造头又能写盘，等于修复失效）
   ok('★★ 栅栏：兜底判据只在 connection 不可用时生效（official === null）',
     src.includes('if (official === null && !trustRouteRequest(req))'))
-  // 401 与 403 语义必须区分：403=来源不可信，401=缺凭据
-  ok('★ 栅栏：401/403 语义区分且带可识别 code（客户端据此提示，而不是渲染假配置）',
-    src.includes("code: 'unauthenticated'") && src.includes("code: 'untrusted-origin'") && src.includes('official === 401'))
+  // 401 / 403 / 503 语义必须区分：403=来源不可信，401=缺凭据，503=认证服务故障
+  ok('★ 栅栏：401/403/503 语义区分且带可识别 code（客户端据此提示，而不是渲染假配置）',
+    src.includes("code: 'unauthenticated'") && src.includes("code: 'untrusted-origin'") &&
+    src.includes("code: 'authentication-unavailable'") && src.includes('official === 401'))
   // 被拒日志必须限速：EventSource 对 403 会持续重连，无限速会刷满日志
   ok('★ 栅栏：被拒日志限速（避免 EventSource 重连刷屏）',
     src.includes('FENCE_LOG_WINDOW_MS') && src.includes('fenceLogSuppressed'))
@@ -13048,7 +13060,7 @@ group('23. 路由信任栅栏：两层结构 + 迁移一次性（防回退）')
   ok('★ 栅栏：位于 routePermgate 首条语句（先于 readBody/init/persist）',
     (function () {
       const i = src.indexOf('async function routePermgate')
-      const j = src.indexOf('officialRejection(req)', i)
+      const j = src.indexOf('officialRejection(req, peer)', i)
       const k = src.indexOf('readBody(req)', i)
       return i >= 0 && j > i && k > j
     })())
@@ -13073,6 +13085,8 @@ group('23. 路由信任栅栏：两层结构 + 迁移一次性（防回退）')
     cli.includes('if (!r.ok)') && cli.includes('fenceErrorOf(body)'))
   ok('★ 客户端：非栅栏的非 2xx 仍透传宿主错误文案（decide 500 / 未知路由 404 的真实原因不能丢）',
     cli.includes("fenceErrorOf(body) || (body && body.error) || ('HTTP ' + r.status)"))
+  ok('★ 客户端：DSH 自身纯文本 401/403 按状态码补齐 code（否则 SSE 认不出，3 秒空轮询）',
+    cli.includes("r.status === 401 ? 'unauthenticated' : 'untrusted-origin'"))
   ok('★ 客户端：栅栏文案中英齐备', cli.includes("'panel.fenceUntrusted'") && cli.includes("'panel.fenceUnauthenticated'") &&
     cli.includes('Request origin is not trusted') && cli.includes('Browser credentials are missing'))
   // EventSource 对栅栏拒绝必须停止重连并上报（否则面板永远停在「没有待审批」的假象里）
