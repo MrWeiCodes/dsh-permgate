@@ -2346,6 +2346,10 @@ window.__ModuleLoader__.load({
 				// 但直接调 Node API 的部分只有 DSH 原生沙箱管得住。文案点出这层区别，
 				// 避免用户把它读成「和 pwsh 一样的命令审查」而放心设成 allow。
 				'quick.run_code': '执行模型写的 TypeScript 程序（程序内直接调用 Node API 的部分不经过本审查）',
+				// cua_run_code 与 run_code 同构；cua 是直接读屏、截图、点击和输入的桌面操作。
+				// 两者都由 DSH 0.3.0-rc.3 起默认启用的 ui-cua 提供，默认 ask。
+				'quick.cua_run_code': '用 TypeScript 程序操作桌面应用（程序内直接调用 Node API 的部分不经过本审查）',
+				'quick.cua': '直接查看屏幕、截图并向桌面应用派发点击与键盘输入',
 				'panel.excExpand': '展开',
 				'panel.excCollapse': '折叠',
 				'panel.excListLink': '例外列表',
@@ -2805,6 +2809,8 @@ window.__ModuleLoader__.load({
 				// the gate one by one, while direct Node API use is bounded only by the
 				// platform sandbox. Saying so keeps it from reading like command review.
 				'quick.run_code': 'run a model-written TypeScript program (direct Node API use inside it bypasses this review)',
+				'quick.cua_run_code': 'run a TypeScript program that operates desktop apps (direct Node API use inside it bypasses this review)',
+				'quick.cua': 'inspect the screen, capture screenshots and dispatch clicks or keyboard input to desktop apps',
 				'panel.excExpand': 'Expand',
 				'panel.excCollapse': 'Collapse',
 				'panel.excListLink': 'Exception list',

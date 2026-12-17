@@ -1039,8 +1039,9 @@ group('5. 快捷工具：预设默认值参与裁决、显式配置优先、删�
   //          加上 wait_agent、team_task_* 四个、plugin_market —— 净 +1
   // 37 → 35：0.3.0 两项删除 —— working_directory（工具已删）与 cordis_inspect_list /
   //          cordis_inspect_query（合并成单个 cordis_inspect）净 -2，再加 +1 的新名。
-  ok('group5: status 下发 quickPreset（35 项：含 schedule 两代键名、合并后的 cordis_inspect）',
-    presetList.length === 35, 'len=' + presetList.length)
+  // 35 → 37：0.3.0-rc.3 起 ui-cua 默认启用，新增 cua_run_code 与 cua 两个默认 ask 的键。
+  ok('group5: status 下发 quickPreset（37 项：含 schedule 两代键名、合并后的 cordis_inspect）',
+    presetList.length === 37, 'len=' + presetList.length)
   ok('group5: quickPreset 与 quickDefaults 键一致', presetList.length > 0 && presetList.every((t) => Object.prototype.hasOwnProperty.call(defaults, t)), JSON.stringify(presetList.filter((t) => !Object.prototype.hasOwnProperty.call(defaults, t))))
   // 9 个权限写工具已移除：它们既不该在预设清单里，也不再是可调用的工具
   const permWrites = presetList.filter((t) => /^perm_/.test(t) && t !== 'perm_status')
@@ -1075,6 +1076,14 @@ group('5. 快捷工具：预设默认值参与裁决、显式配置优先、删�
   // 这里只钉「默认不放行」这一半：把它改成 allow 时本条必须变红。
   const rrc = await probe('run_code')
   ok('★ group5: run_code 默认不被静默放行（程序内直接 Node API 不过本审查）', rrc.nexted === false, JSON.stringify(rrc.out))
+  // cua 与 cua_run_code 同属 ui-cua 提供的桌面操作面（0.3.0-rc.3 起默认启用）：
+  // 前者直接读屏/截图/派发输入，后者是能直接调 Node API 的 TypeScript 程序。
+  // 未在配置里显式设过这两个键时，默认必须是 ask，不能因兜底放宽而静默放行。
+  const rcua = await probe('cua')
+  const rcuaRun = await probe('cua_run_code')
+  ok('★ group5: cua 与 cua_run_code 默认不被静默放行（桌面操作与程序执行都须先问）',
+    rcua.nexted === false && rcuaRun.nexted === false,
+    'cua=' + rcua.nexted + ' cua_run_code=' + rcuaRun.nexted)
 
   // 老配置残留的已移除写工具键：必须在加载时被丢弃（否则设置页出现无说明的孤儿行，
   // 且残留的 allow 会在将来同名工具复活时绕过 QUICK_DEFAULTS 的 ask —— issue #3 老路）

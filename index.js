@@ -458,6 +458,14 @@ const QUICK_DEFAULTS = {
   // 本表不设硬编码排除 —— 那会让面板显示与实际裁决分叉（面板说谎）。
   // 存量配置无需迁移：上一发布版没有这个键，不会落盘（理由同 schedule_* 那条）。
   run_code: 'ask',
+  // cua / cua_run_code：DSH 0.3.0-rc.3 起 ui-cua 默认启用（enabled 默认 true）。
+  // standard 等预设下模型可见 cua_run_code，ptc 预设下可见原始 cua 工具。
+  // cua_run_code 与 run_code 同构：执行模型写的 TypeScript 程序，程序内直接调 Node API
+  // 的部分不经 tools/pre-execute，只有 DSH 原生沙箱管得住；cua 则直接读屏、截图、点击、
+  // 输入。两者默认 ask，让面板上各有独立一行可单独设 deny —— 不放进本表就只剩兜底，
+  // 兜底一旦放宽为 allow 即静默放行。
+  cua_run_code: 'ask',
+  cua: 'ask',
   // ── 子代理协作：等待与共享任务板 ──────────────────────────────────────────
   // 五个都只操作 subagent 树内的协作状态：不碰文件系统、不执行命令、不改本插件配置。
   //
